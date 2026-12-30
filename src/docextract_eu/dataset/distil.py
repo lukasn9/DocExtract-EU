@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -304,8 +306,13 @@ def distil_chunks(
     max_http_retries: int = 5,
     base_retry_delay_s: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    concurrency: int = 1,
+    on_progress: Callable[[int, int, DistilStats], None] | None = None,
 ) -> tuple[list[tuple[DocumentChunk, ExtractionResult]], DistilStats]:
     """Distil structured extractions from a teacher API with caching and a hard cost cap."""
+    if concurrency < 1:
+        raise ValueError("concurrency must be at least 1.")
+
     provider_cfg = _resolve_provider(provider)
     resolved_model = model or provider_cfg["default_model"]
     resolved_cache_path = Path(cache_path)
@@ -337,54 +344,87 @@ def distil_chunks(
         provider_cfg["api_key_env"], ""
     )
 
-    results: list[tuple[DocumentChunk, ExtractionResult]] = []
-    owns_client = client is None
-    http_client = client if client is not None else httpx.Client(timeout=timeout)
+    lock = threading.Lock()
+    reserved_cost = 0.0
+    budget_exhausted = False
+    completed_count = 0
     made_api_call = False
+    indexed_results: list[tuple[int, DocumentChunk, ExtractionResult]] = []
+    owns_client = client is None
+    if client is not None:
+        http_client = client
+    else:
+        limits = httpx.Limits(
+            max_connections=concurrency + 4,
+            max_keepalive_connections=concurrency + 2,
+        )
+        http_client = httpx.Client(timeout=timeout, limits=limits)
 
-    try:
-        for chunk in chunks:
-            key = _cache_key(resolved_model, PROMPT_VERSION, chunk.sha256)
+    def _notify_progress() -> None:
+        if on_progress is not None:
+            on_progress(completed_count, stats.total, stats.model_copy())
+
+    def _process_one(idx: int, chunk: DocumentChunk) -> None:
+        nonlocal reserved_cost, budget_exhausted, completed_count, made_api_call
+
+        key = _cache_key(resolved_model, PROMPT_VERSION, chunk.sha256)
+        with lock:
             cached_record = cache.get(key)
             if cached_record is not None:
                 stats.cached += 1
+                completed_count += 1
                 if cached_record.get("passed") and cached_record.get("result") is not None:
                     result = ExtractionResult.model_validate(cached_record["result"])
-                    results.append((chunk, result))
-                continue
+                    indexed_results.append((idx, chunk, result))
+                _notify_progress()
+                return
+            if budget_exhausted:
+                return
 
-            if not resolved_api_key:
-                raise ValueError(
-                    f"Missing API key for provider {provider!r}. "
-                    f"Set {provider_cfg['api_key_env']} or pass api_key."
-                )
+        if not resolved_api_key:
+            raise ValueError(
+                f"Missing API key for provider {provider!r}. "
+                f"Set {provider_cfg['api_key_env']} or pass api_key."
+            )
 
-            base_messages = build_messages(chunk)
-            messages = base_messages
-            chunk_input_tokens = 0
-            chunk_output_tokens = 0
-            chunk_cost = 0.0
-            last_errors: list[str] = []
-            accepted: ExtractionResult | None = None
-            attempts_used = 0
-            stopped_for_budget = False
+        base_messages = build_messages(chunk)
+        messages = base_messages
+        chunk_input_tokens = 0
+        chunk_output_tokens = 0
+        chunk_cost = 0.0
+        last_errors: list[str] = []
+        accepted: ExtractionResult | None = None
+        attempts_used = 0
+        stopped_for_budget = False
 
-            for attempt in range(1, 3):
-                projected_input = _estimate_messages_tokens(messages)
-                projected_cost = _calculate_cost_usd(
-                    projected_input,
-                    avg_output_tokens,
-                    input_price,
-                    output_price,
-                )
-                if stats.estimated_cost_usd + projected_cost > max_cost_usd:
-                    stats.budget_stopped += 1
+        for attempt in range(1, 3):
+            projected_input = _estimate_messages_tokens(messages)
+            projected_cost = _calculate_cost_usd(
+                projected_input,
+                avg_output_tokens,
+                input_price,
+                output_price,
+            )
+            with lock:
+                if budget_exhausted or (
+                    stats.estimated_cost_usd + reserved_cost + projected_cost > max_cost_usd
+                ):
+                    if not budget_exhausted:
+                        budget_exhausted = True
+                        stats.budget_stopped += 1
                     stopped_for_budget = True
                     break
+                reserved_cost += projected_cost
+                should_delay = concurrency == 1 and made_api_call and request_delay_s > 0.0
 
-                if made_api_call and request_delay_s > 0.0:
-                    sleep_fn(request_delay_s)
+            if should_delay:
+                sleep_fn(request_delay_s)
 
+            call_succeeded = False
+            in_toks = 0
+            out_toks = 0
+            raw_content = ""
+            try:
                 raw_content, in_toks, out_toks = _call_teacher_api(
                     http_client,
                     provider_cfg["base_url"],
@@ -396,69 +436,97 @@ def distil_chunks(
                     base_retry_delay_s=base_retry_delay_s,
                     sleep_fn=sleep_fn,
                 )
-                made_api_call = True
-                attempts_used = attempt
-                call_cost = _calculate_cost_usd(in_toks, out_toks, input_price, output_price)
-                stats.input_tokens += in_toks
-                stats.output_tokens += out_toks
-                stats.estimated_cost_usd += call_cost
-                chunk_input_tokens += in_toks
-                chunk_output_tokens += out_toks
-                chunk_cost += call_cost
+                call_succeeded = True
+            finally:
+                with lock:
+                    reserved_cost = max(0.0, reserved_cost - projected_cost)
+                    if call_succeeded:
+                        made_api_call = True
+                        call_cost = _calculate_cost_usd(
+                            in_toks, out_toks, input_price, output_price
+                        )
+                        stats.input_tokens += in_toks
+                        stats.output_tokens += out_toks
+                        stats.estimated_cost_usd += call_cost
+                        chunk_input_tokens += in_toks
+                        chunk_output_tokens += out_toks
+                        chunk_cost += call_cost
 
-                candidate, errors = _validate_candidate(raw_content, chunk, min_quote_score)
-                if candidate is not None:
-                    accepted = candidate
-                    break
-
-                last_errors = errors
-                if attempt == 1:
-                    messages = _build_retry_messages(base_messages, raw_content, errors)
-
-            if stopped_for_budget:
+            attempts_used = attempt
+            candidate, errors = _validate_candidate(raw_content, chunk, min_quote_score)
+            if candidate is not None:
+                accepted = candidate
                 break
 
+            last_errors = errors
+            if attempt == 1:
+                messages = _build_retry_messages(base_messages, raw_content, errors)
+
+        if stopped_for_budget:
+            return
+
+        if accepted is not None:
+            record: dict[str, Any] = {
+                "model": resolved_model,
+                "prompt_version": PROMPT_VERSION,
+                "chunk_sha256": chunk.sha256,
+                "chunk_id": chunk.chunk_id,
+                "provider": provider.lower().strip(),
+                "passed": True,
+                "attempts": attempts_used,
+                "errors": [],
+                "input_tokens": chunk_input_tokens,
+                "output_tokens": chunk_output_tokens,
+                "cost_usd": chunk_cost,
+                "result": accepted.model_dump(mode="json"),
+            }
+        else:
+            record = {
+                "model": resolved_model,
+                "prompt_version": PROMPT_VERSION,
+                "chunk_sha256": chunk.sha256,
+                "chunk_id": chunk.chunk_id,
+                "provider": provider.lower().strip(),
+                "passed": False,
+                "attempts": attempts_used,
+                "errors": last_errors,
+                "input_tokens": chunk_input_tokens,
+                "output_tokens": chunk_output_tokens,
+                "cost_usd": chunk_cost,
+                "result": None,
+            }
+
+        with lock:
             if accepted is not None:
                 if attempts_used == 1:
                     stats.passed_first_try += 1
                 else:
                     stats.passed_after_retry += 1
-                results.append((chunk, accepted))
-                record: dict[str, Any] = {
-                    "model": resolved_model,
-                    "prompt_version": PROMPT_VERSION,
-                    "chunk_sha256": chunk.sha256,
-                    "chunk_id": chunk.chunk_id,
-                    "provider": provider.lower().strip(),
-                    "passed": True,
-                    "attempts": attempts_used,
-                    "errors": [],
-                    "input_tokens": chunk_input_tokens,
-                    "output_tokens": chunk_output_tokens,
-                    "cost_usd": chunk_cost,
-                    "result": accepted.model_dump(mode="json"),
-                }
+                indexed_results.append((idx, chunk, accepted))
             else:
                 stats.rejected += 1
-                record = {
-                    "model": resolved_model,
-                    "prompt_version": PROMPT_VERSION,
-                    "chunk_sha256": chunk.sha256,
-                    "chunk_id": chunk.chunk_id,
-                    "provider": provider.lower().strip(),
-                    "passed": False,
-                    "attempts": attempts_used,
-                    "errors": last_errors,
-                    "input_tokens": chunk_input_tokens,
-                    "output_tokens": chunk_output_tokens,
-                    "cost_usd": chunk_cost,
-                    "result": None,
-                }
-
             _append_cache(resolved_cache_path, record)
             cache[key] = record
+            completed_count += 1
+            _notify_progress()
+
+    try:
+        if concurrency == 1:
+            for idx, chunk in enumerate(chunks):
+                _process_one(idx, chunk)
+                if budget_exhausted:
+                    break
+        else:
+            with ThreadPoolExecutor(max_workers=concurrency) as executor:
+                futures = [
+                    executor.submit(_process_one, idx, chunk) for idx, chunk in enumerate(chunks)
+                ]
+                for future in as_completed(futures):
+                    future.result()
     finally:
         if owns_client:
             http_client.close()
 
+    indexed_results.sort(key=lambda item: item[0])
+    results = [(chunk, result) for _, chunk, result in indexed_results]
     return results, stats

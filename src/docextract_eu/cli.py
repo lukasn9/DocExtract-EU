@@ -161,19 +161,32 @@ def distil(
     request_delay: float = typer.Option(
         0.0, help="Delay in seconds between API calls (useful for free routes)."
     ),
+    concurrency: int = typer.Option(
+        1, min=1, max=20, help="Concurrent API requests (1 to 20)."
+    ),
     limit: int | None = typer.Option(None, help="Optional maximum number of chunks to process."),
     dry_run: bool = typer.Option(True, help="Estimate cost without making API calls."),
 ) -> None:
     """Distil structured extraction targets with quote verification and a cost cap."""
     import httpx
 
-    from docextract_eu.dataset.distil import distil_chunks
+    from docextract_eu.dataset.distil import DistilStats, distil_chunks
     from docextract_eu.ingest.base import load_jsonl
     from docextract_eu.schema import DocumentChunk
 
     chunks = load_jsonl(DocumentChunk, chunks_path)
     if limit is not None:
         chunks = chunks[:limit]
+
+    def _report_progress(done: int, total: int, current_stats: DistilStats) -> None:
+        ok_count = current_stats.passed_first_try + current_stats.passed_after_retry
+        typer.echo(
+            f"[{done}/{total}] ok={ok_count} "
+            f"cached={current_stats.cached} rejected={current_stats.rejected} "
+            f"cost=${current_stats.estimated_cost_usd:.4f}",
+            err=True,
+        )
+
     try:
         pairs, stats = distil_chunks(
             chunks=chunks,
@@ -182,6 +195,8 @@ def distil(
             cache_path=cache_path,
             max_cost_usd=max_cost_usd,
             request_delay_s=request_delay,
+            concurrency=concurrency,
+            on_progress=None if dry_run else _report_progress,
             dry_run=dry_run,
         )
     except httpx.HTTPStatusError as exc:

@@ -505,3 +505,110 @@ def test_request_delay_between_api_calls(tmp_path: Path) -> None:
     assert len(results) == 2
     assert stats.passed_first_try == 2
     assert sleeps == [2.5]
+
+
+def test_parallel_distil_preserves_order_and_cache(tmp_path: Path) -> None:
+    quotes = [
+        "alpha trigger condition",
+        "beta trigger condition",
+        "gamma trigger condition",
+        "delta trigger condition",
+    ]
+    chunks = [
+        _make_chunk(chunk_id=f"c{i}", text=f"Article 35. Rule {q} applies.")
+        for i, q in enumerate(quotes)
+    ]
+    cache_path = tmp_path / "cache.jsonl"
+    progress_seen: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_text = body["messages"][1]["content"]
+        matched = next(q for q in quotes if q in user_text)
+        return httpx.Response(
+            200,
+            json=_mock_response(json.dumps(_valid_payload(matched)), 500, 200),
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        results, stats = distil_chunks(
+            chunks,
+            provider="deepseek",
+            model="deepseek-chat",
+            cache_path=cache_path,
+            max_cost_usd=1.0,
+            client=client,
+            api_key="ds-test-key",
+            concurrency=4,
+            on_progress=lambda done, total, s: progress_seen.append(done),
+        )
+    finally:
+        client.close()
+
+    assert [chunk.chunk_id for chunk, _ in results] == ["c0", "c1", "c2", "c3"]
+    assert stats.passed_first_try == 4
+    assert stats.rejected == 0
+    assert sorted(progress_seen) == [1, 2, 3, 4]
+    cache_lines = cache_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(cache_lines) == 4
+    for line in cache_lines:
+        parsed = json.loads(line)
+        assert parsed["passed"] is True
+
+
+def test_parallel_distil_honours_budget_cap(tmp_path: Path) -> None:
+    chunks = [
+        _make_chunk(
+            chunk_id=f"c{i}",
+            text=f"Article 35. Condition {i} likely to result in a high risk.",
+        )
+        for i in range(4)
+    ]
+    cache_path = tmp_path / "cache.jsonl"
+    single_est = estimate_distillation_cost([chunks[0]], model="deepseek-chat")
+    tight_cap = single_est["estimated_cost_usd"] * 1.15
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json=_mock_response(
+                json.dumps(_valid_payload("likely to result in a high risk")),
+                500,
+                200,
+            ),
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        results, stats = distil_chunks(
+            chunks,
+            provider="deepseek",
+            model="deepseek-chat",
+            cache_path=cache_path,
+            max_cost_usd=tight_cap,
+            client=client,
+            api_key="ds-test-key",
+            concurrency=4,
+        )
+    finally:
+        client.close()
+
+    assert calls == 1
+    assert len(results) == 1
+    assert stats.budget_stopped == 1
+    assert stats.estimated_cost_usd <= tight_cap
+
+
+def test_distil_invalid_concurrency_raises(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="concurrency"):
+        distil_chunks(
+            [_make_chunk()],
+            provider="deepseek",
+            cache_path=tmp_path / "cache.jsonl",
+            concurrency=0,
+            dry_run=True,
+        )
