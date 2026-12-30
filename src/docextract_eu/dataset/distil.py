@@ -1,0 +1,422 @@
+"""Budget-capped distillation pipeline using OpenAI-compatible teacher APIs."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+from docextract_eu.dataset.verify import verify_extraction
+from docextract_eu.prompts import PROMPT_VERSION, build_messages
+from docextract_eu.schema import DocumentChunk, ExtractionResult
+
+PROVIDER_CONFIGS: dict[str, dict[str, str]] = {
+    "deepseek": {
+        "base_url": "https://api.deepseek.com/v1",
+        "default_model": "deepseek-chat",
+        "api_key_env": "DEEPSEEK_API_KEY",
+    },
+    "openrouter": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "default_model": "deepseek/deepseek-chat",
+        "api_key_env": "OPENROUTER_API_KEY",
+    },
+}
+
+DEFAULT_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
+    "deepseek-chat": {"input": 0.27, "output": 1.10},
+    "deepseek-reasoner": {"input": 0.55, "output": 2.19},
+    "deepseek/deepseek-chat": {"input": 0.30, "output": 0.90},
+    "deepseek/deepseek-r1": {"input": 0.55, "output": 2.19},
+}
+
+DEFAULT_FALLBACK_PRICING_USD_PER_1M: dict[str, float] = {
+    "input": 0.30,
+    "output": 1.10,
+}
+
+_CODE_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+CacheKey = tuple[str, str, str]
+
+
+class DistilStats(BaseModel):
+    """Aggregate counters and cost accounting for a distillation run."""
+
+    total: int = 0
+    cached: int = 0
+    passed_first_try: int = 0
+    passed_after_retry: int = 0
+    rejected: int = 0
+    budget_stopped: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+
+
+def _resolve_provider(provider: str) -> dict[str, str]:
+    key = provider.lower().strip()
+    if key not in PROVIDER_CONFIGS:
+        supported = ", ".join(sorted(PROVIDER_CONFIGS))
+        raise ValueError(f"Unsupported provider {provider!r}. Expected one of: {supported}.")
+    return PROVIDER_CONFIGS[key]
+
+
+def _resolve_pricing(
+    model: str,
+    pricing: dict[str, dict[str, float]] | None = None,
+) -> tuple[float, float]:
+    table = pricing if pricing is not None else DEFAULT_PRICING_USD_PER_1M
+    entry = table.get(model)
+    if entry is None:
+        entry = DEFAULT_FALLBACK_PRICING_USD_PER_1M
+    return float(entry["input"]), float(entry["output"])
+
+
+def _estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def _estimate_messages_tokens(messages: list[dict[str, str]]) -> int:
+    return sum(_estimate_tokens(msg.get("content", "")) + 4 for msg in messages)
+
+
+def _calculate_cost_usd(
+    input_tokens: int,
+    output_tokens: int,
+    input_price_per_1m: float,
+    output_price_per_1m: float,
+) -> float:
+    return (
+        (input_tokens / 1_000_000.0) * input_price_per_1m
+        + (output_tokens / 1_000_000.0) * output_price_per_1m
+    )
+
+
+def strip_code_fences(text: str) -> str:
+    """Strip surrounding markdown code fences from a model response."""
+    stripped = text.strip()
+    match = _CODE_FENCE_RE.match(stripped)
+    if match:
+        return match.group(1).strip()
+    return stripped
+
+
+def estimate_distillation_cost(
+    chunks: list[DocumentChunk],
+    model: str,
+    avg_output_tokens: int = 700,
+    pricing: dict[str, dict[str, float]] | None = None,
+) -> dict[str, float]:
+    """Estimate token counts and USD cost for distilling the provided chunks."""
+    input_price, output_price = _resolve_pricing(model, pricing)
+    total_input_tokens = sum(_estimate_messages_tokens(build_messages(chunk)) for chunk in chunks)
+    total_output_tokens = len(chunks) * avg_output_tokens
+    input_cost = (total_input_tokens / 1_000_000.0) * input_price
+    output_cost = (total_output_tokens / 1_000_000.0) * output_price
+    return {
+        "num_chunks": float(len(chunks)),
+        "input_tokens": float(total_input_tokens),
+        "output_tokens": float(total_output_tokens),
+        "input_cost_usd": float(input_cost),
+        "output_cost_usd": float(output_cost),
+        "estimated_cost_usd": float(input_cost + output_cost),
+        "input_price_per_1m": input_price,
+        "output_price_per_1m": output_price,
+    }
+
+
+def _cache_key(model: str, prompt_version: str, chunk_sha256: str) -> CacheKey:
+    return (model, prompt_version, chunk_sha256)
+
+
+def _load_cache(cache_path: Path) -> dict[CacheKey, dict[str, Any]]:
+    cache: dict[CacheKey, dict[str, Any]] = {}
+    if not cache_path.exists():
+        return cache
+    with cache_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            raw = line.strip()
+            if not raw:
+                continue
+            record = json.loads(raw)
+            key = _cache_key(
+                str(record["model"]),
+                str(record["prompt_version"]),
+                str(record["chunk_sha256"]),
+            )
+            cache[key] = record
+    return cache
+
+
+def _append_cache(cache_path: Path, record: dict[str, Any]) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    with cache_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        handle.flush()
+
+
+def _format_validation_error(exc: ValidationError) -> list[str]:
+    errors: list[str] = []
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err.get("loc", ()))
+        msg = err.get("msg", "validation error")
+        errors.append(f"{loc}: {msg}" if loc else msg)
+    return errors
+
+
+def _validate_candidate(
+    raw_content: str,
+    chunk: DocumentChunk,
+    min_quote_score: float,
+) -> tuple[ExtractionResult | None, list[str]]:
+    cleaned = strip_code_fences(raw_content)
+    try:
+        parsed = ExtractionResult.model_validate_json(cleaned)
+    except ValidationError as exc:
+        return None, _format_validation_error(exc)
+    except ValueError as exc:
+        return None, [str(exc)]
+
+    report = verify_extraction(
+        parsed,
+        chunk.text,
+        min_quote_score=min_quote_score,
+        expected_language=chunk.language,
+    )
+    if not report.passed:
+        return None, report.errors
+    return parsed, []
+
+
+def _call_teacher_api(
+    client: httpx.Client,
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+) -> tuple[str, int, int]:
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "response_format": {"type": "json_object"},
+    }
+    response = client.post(url, headers=headers, json=payload)
+    response.raise_for_status()
+    data = response.json()
+
+    choices = data.get("choices") or []
+    if not choices:
+        raise ValueError("Teacher API response contained no choices.")
+    message = choices[0].get("message") or {}
+    content = message.get("content") or ""
+    if not isinstance(content, str):
+        raise ValueError("Teacher API message content must be a string.")
+
+    usage = data.get("usage") or {}
+    input_tokens = int(usage.get("prompt_tokens") or _estimate_messages_tokens(messages))
+    output_tokens = int(usage.get("completion_tokens") or _estimate_tokens(content))
+    return content, input_tokens, output_tokens
+
+
+def _build_retry_messages(
+    base_messages: list[dict[str, str]],
+    previous_content: str,
+    errors: list[str],
+) -> list[dict[str, str]]:
+    error_lines = "\n".join(f"- {err}" for err in errors)
+    feedback = (
+        "Your previous JSON output failed validation with the following errors:\n"
+        f"{error_lines}\n\n"
+        "Please fix every error and return strictly valid JSON matching the schema. "
+        "Copy every evidence.quote verbatim from the source text."
+    )
+    return [
+        *base_messages,
+        {"role": "assistant", "content": previous_content},
+        {"role": "user", "content": feedback},
+    ]
+
+
+def distil_chunks(
+    chunks: list[DocumentChunk],
+    provider: str = "deepseek",
+    model: str | None = None,
+    cache_path: Path | str = "data/cache/distil_cache.jsonl",
+    max_cost_usd: float = 2.0,
+    dry_run: bool = False,
+    client: httpx.Client | None = None,
+    api_key: str | None = None,
+    *,
+    pricing: dict[str, dict[str, float]] | None = None,
+    min_quote_score: float = 0.92,
+    avg_output_tokens: int = 700,
+    temperature: float = 0.0,
+    timeout: float = 120.0,
+) -> tuple[list[tuple[DocumentChunk, ExtractionResult]], DistilStats]:
+    """Distil structured extractions from a teacher API with caching and a hard cost cap."""
+    provider_cfg = _resolve_provider(provider)
+    resolved_model = model or provider_cfg["default_model"]
+    resolved_cache_path = Path(cache_path)
+    input_price, output_price = _resolve_pricing(resolved_model, pricing)
+    cache = _load_cache(resolved_cache_path)
+
+    stats = DistilStats(total=len(chunks))
+
+    if dry_run:
+        uncached: list[DocumentChunk] = []
+        for chunk in chunks:
+            key = _cache_key(resolved_model, PROMPT_VERSION, chunk.sha256)
+            if key in cache:
+                stats.cached += 1
+            else:
+                uncached.append(chunk)
+        estimate = estimate_distillation_cost(
+            uncached,
+            resolved_model,
+            avg_output_tokens=avg_output_tokens,
+            pricing=pricing,
+        )
+        stats.input_tokens = int(estimate["input_tokens"])
+        stats.output_tokens = int(estimate["output_tokens"])
+        stats.estimated_cost_usd = estimate["estimated_cost_usd"]
+        return [], stats
+
+    resolved_api_key = api_key if api_key is not None else os.environ.get(
+        provider_cfg["api_key_env"], ""
+    )
+
+    results: list[tuple[DocumentChunk, ExtractionResult]] = []
+    owns_client = client is None
+    http_client = client if client is not None else httpx.Client(timeout=timeout)
+
+    try:
+        for chunk in chunks:
+            key = _cache_key(resolved_model, PROMPT_VERSION, chunk.sha256)
+            cached_record = cache.get(key)
+            if cached_record is not None:
+                stats.cached += 1
+                if cached_record.get("passed") and cached_record.get("result") is not None:
+                    result = ExtractionResult.model_validate(cached_record["result"])
+                    results.append((chunk, result))
+                continue
+
+            if not resolved_api_key:
+                raise ValueError(
+                    f"Missing API key for provider {provider!r}. "
+                    f"Set {provider_cfg['api_key_env']} or pass api_key."
+                )
+
+            base_messages = build_messages(chunk)
+            messages = base_messages
+            chunk_input_tokens = 0
+            chunk_output_tokens = 0
+            chunk_cost = 0.0
+            last_errors: list[str] = []
+            accepted: ExtractionResult | None = None
+            attempts_used = 0
+            stopped_for_budget = False
+
+            for attempt in range(1, 3):
+                projected_input = _estimate_messages_tokens(messages)
+                projected_cost = _calculate_cost_usd(
+                    projected_input,
+                    avg_output_tokens,
+                    input_price,
+                    output_price,
+                )
+                if stats.estimated_cost_usd + projected_cost > max_cost_usd:
+                    stats.budget_stopped += 1
+                    stopped_for_budget = True
+                    break
+
+                raw_content, in_toks, out_toks = _call_teacher_api(
+                    http_client,
+                    provider_cfg["base_url"],
+                    resolved_api_key,
+                    resolved_model,
+                    messages,
+                    temperature,
+                )
+                attempts_used = attempt
+                call_cost = _calculate_cost_usd(in_toks, out_toks, input_price, output_price)
+                stats.input_tokens += in_toks
+                stats.output_tokens += out_toks
+                stats.estimated_cost_usd += call_cost
+                chunk_input_tokens += in_toks
+                chunk_output_tokens += out_toks
+                chunk_cost += call_cost
+
+                candidate, errors = _validate_candidate(raw_content, chunk, min_quote_score)
+                if candidate is not None:
+                    accepted = candidate
+                    break
+
+                last_errors = errors
+                if attempt == 1:
+                    messages = _build_retry_messages(base_messages, raw_content, errors)
+
+            if stopped_for_budget:
+                break
+
+            if accepted is not None:
+                if attempts_used == 1:
+                    stats.passed_first_try += 1
+                else:
+                    stats.passed_after_retry += 1
+                results.append((chunk, accepted))
+                record: dict[str, Any] = {
+                    "model": resolved_model,
+                    "prompt_version": PROMPT_VERSION,
+                    "chunk_sha256": chunk.sha256,
+                    "chunk_id": chunk.chunk_id,
+                    "provider": provider.lower().strip(),
+                    "passed": True,
+                    "attempts": attempts_used,
+                    "errors": [],
+                    "input_tokens": chunk_input_tokens,
+                    "output_tokens": chunk_output_tokens,
+                    "cost_usd": chunk_cost,
+                    "result": accepted.model_dump(mode="json"),
+                }
+            else:
+                stats.rejected += 1
+                record = {
+                    "model": resolved_model,
+                    "prompt_version": PROMPT_VERSION,
+                    "chunk_sha256": chunk.sha256,
+                    "chunk_id": chunk.chunk_id,
+                    "provider": provider.lower().strip(),
+                    "passed": False,
+                    "attempts": attempts_used,
+                    "errors": last_errors,
+                    "input_tokens": chunk_input_tokens,
+                    "output_tokens": chunk_output_tokens,
+                    "cost_usd": chunk_cost,
+                    "result": None,
+                }
+
+            _append_cache(resolved_cache_path, record)
+            cache[key] = record
+    finally:
+        if owns_client:
+            http_client.close()
+
+    return results, stats
