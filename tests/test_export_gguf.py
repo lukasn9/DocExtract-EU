@@ -11,6 +11,7 @@ import pytest
 from docextract_eu.train.export_gguf import (
     build_gguf_commands,
     export_lora_to_gguf,
+    find_first_adapter,
     resolve_base_model,
 )
 
@@ -87,3 +88,24 @@ def test_export_lora_to_gguf_dry_run(
         assert "torch" not in sys.modules
     if not had_peft:
         assert "peft" not in sys.modules
+
+
+def test_find_first_adapter_skips_incomplete_and_finds_valid(tmp_path: Path) -> None:
+    outputs_root = tmp_path / "outputs"
+    incomplete = outputs_root / "a_empty_lora"
+    _write_adapter_config(incomplete, "mistralai/Ministral-3-3B-Instruct-2512-BF16")
+
+    valid = outputs_root / "b_ministral3_8b_lora" / "checkpoint-84"
+    _write_adapter_config(valid, "mistralai/Ministral-3-8B-Instruct-2512-BF16")
+    (valid / "adapter_model.safetensors").write_bytes(b"weights")
+
+    later = outputs_root / "c_qwen3_4b_lora"
+    _write_adapter_config(later, "Qwen/Qwen3-4B")
+    (later / "adapter_model.bin").write_bytes(b"weights")
+
+    assert find_first_adapter(outputs_root) == valid
+
+    empty_root = tmp_path / "no_adapters"
+    empty_root.mkdir()
+    with pytest.raises(FileNotFoundError, match="No valid LoRA adapter"):
+        find_first_adapter(empty_root)

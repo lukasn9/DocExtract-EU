@@ -11,6 +11,24 @@ from typing import Any
 
 from docextract_eu.train.sft import _is_multimodal_mistral3
 
+_ADAPTER_WEIGHT_FILES = ("adapter_model.safetensors", "adapter_model.bin")
+
+
+def find_first_adapter(outputs_root: Path = Path("outputs")) -> Path:
+    """Return the first populated LoRA adapter directory under outputs_root."""
+    root = Path(outputs_root)
+    if not root.exists():
+        raise FileNotFoundError(f"Outputs directory not found: {root}")
+
+    candidates = sorted(root.rglob("adapter_config.json"))
+    for config_path in candidates:
+        adapter_dir = config_path.parent
+        if any((adapter_dir / name).is_file() for name in _ADAPTER_WEIGHT_FILES):
+            return adapter_dir
+    raise FileNotFoundError(
+        f"No valid LoRA adapter (adapter_config.json + weights) found under {root}"
+    )
+
 
 def resolve_base_model(adapter_dir: Path, base_model: str | None = None) -> str:
     """Resolve the base Hugging Face model ID from an override or adapter_config.json."""
