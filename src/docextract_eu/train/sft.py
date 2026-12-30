@@ -170,6 +170,7 @@ def _build_sft_config_kwargs(
     sft_config_cls: Any,
 ) -> tuple[dict[str, Any], bool]:
     params = inspect.signature(sft_config_cls.__init__).parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     kwargs: dict[str, Any] = {
         "output_dir": cfg.output_dir,
         "num_train_epochs": cfg.num_train_epochs,
@@ -179,7 +180,6 @@ def _build_sft_config_kwargs(
         "gradient_checkpointing": cfg.gradient_checkpointing,
         "learning_rate": cfg.learning_rate,
         "lr_scheduler_type": cfg.lr_scheduler_type,
-        "warmup_ratio": cfg.warmup_ratio,
         "weight_decay": cfg.weight_decay,
         "max_grad_norm": cfg.max_grad_norm,
         "optim": cfg.optim,
@@ -192,6 +192,11 @@ def _build_sft_config_kwargs(
         "packing": cfg.packing,
         "report_to": cfg.report_to,
     }
+    if "warmup_ratio" in params or has_var_kw:
+        kwargs["warmup_ratio"] = cfg.warmup_ratio
+    elif "warmup_steps" in params:
+        kwargs["warmup_steps"] = cfg.warmup_ratio
+
     if "max_length" in params:
         kwargs["max_length"] = cfg.max_seq_length
     elif "max_seq_length" in params:
@@ -206,6 +211,9 @@ def _build_sft_config_kwargs(
     if cfg.completion_only_loss and "completion_only_loss" in params:
         kwargs["completion_only_loss"] = True
         completion_only_enabled = True
+
+    if not has_var_kw:
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
 
     return kwargs, completion_only_enabled
 

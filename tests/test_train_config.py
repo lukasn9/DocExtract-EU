@@ -175,3 +175,29 @@ def test_is_multimodal_mistral3_detection() -> None:
     assert _is_multimodal_mistral3("custom/model", "custom", model_type="mistral3")
     assert not _is_multimodal_mistral3("Qwen/Qwen3-4B", "qwen3_4b")
     assert not _is_multimodal_mistral3("Qwen/Qwen3-8B", "qwen3_8b")
+
+
+def test_build_sft_config_kwargs_maps_warmup_ratio_to_warmup_steps() -> None:
+    from docextract_eu.train.sft import _build_sft_config_kwargs
+
+    class DummySFTConfigV5:
+        def __init__(
+            self,
+            output_dir: str,
+            num_train_epochs: float,
+            warmup_steps: float = 0,
+            max_length: int = 1024,
+            eval_strategy: str = "no",
+            completion_only_loss: bool = False,
+        ) -> None:
+            self.output_dir = output_dir
+
+    cfg = load_train_config(CONFIG_DIR / "ministral3_3b.yaml")
+    kwargs, completion_only = _build_sft_config_kwargs(cfg, DummySFTConfigV5)
+
+    assert "warmup_ratio" not in kwargs
+    assert kwargs["warmup_steps"] == cfg.warmup_ratio
+    assert kwargs["max_length"] == cfg.max_seq_length
+    assert kwargs["eval_strategy"] == cfg.eval_strategy
+    assert completion_only is True
+    assert "learning_rate" not in kwargs
