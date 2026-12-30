@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +46,7 @@ _CODE_FENCE_RE = re.compile(
     r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
     re.DOTALL | re.IGNORECASE,
 )
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 CacheKey = tuple[str, str, str]
 
@@ -201,6 +204,20 @@ def _validate_candidate(
     return parsed, []
 
 
+def _retry_delay_seconds(
+    response: httpx.Response,
+    attempt_idx: int,
+    base_retry_delay_s: float,
+) -> float:
+    retry_after = response.headers.get("Retry-After")
+    if retry_after:
+        try:
+            return max(0.0, float(retry_after.strip()))
+        except ValueError:
+            pass
+    return min(30.0, base_retry_delay_s * (2**attempt_idx))
+
+
 def _call_teacher_api(
     client: httpx.Client,
     base_url: str,
@@ -208,6 +225,10 @@ def _call_teacher_api(
     model: str,
     messages: list[dict[str, str]],
     temperature: float,
+    *,
+    max_http_retries: int = 5,
+    base_retry_delay_s: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[str, int, int]:
     url = f"{base_url.rstrip('/')}/chat/completions"
     headers = {
@@ -220,7 +241,14 @@ def _call_teacher_api(
         "temperature": temperature,
         "response_format": {"type": "json_object"},
     }
-    response = client.post(url, headers=headers, json=payload)
+    response: httpx.Response | None = None
+    for retry_idx in range(max_http_retries + 1):
+        response = client.post(url, headers=headers, json=payload)
+        if response.status_code not in _RETRYABLE_STATUS_CODES or retry_idx >= max_http_retries:
+            break
+        sleep_fn(_retry_delay_seconds(response, retry_idx, base_retry_delay_s))
+
+    assert response is not None
     response.raise_for_status()
     data = response.json()
 
@@ -272,6 +300,10 @@ def distil_chunks(
     avg_output_tokens: int = 700,
     temperature: float = 0.0,
     timeout: float = 120.0,
+    request_delay_s: float = 0.0,
+    max_http_retries: int = 5,
+    base_retry_delay_s: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[list[tuple[DocumentChunk, ExtractionResult]], DistilStats]:
     """Distil structured extractions from a teacher API with caching and a hard cost cap."""
     provider_cfg = _resolve_provider(provider)
@@ -308,6 +340,7 @@ def distil_chunks(
     results: list[tuple[DocumentChunk, ExtractionResult]] = []
     owns_client = client is None
     http_client = client if client is not None else httpx.Client(timeout=timeout)
+    made_api_call = False
 
     try:
         for chunk in chunks:
@@ -349,6 +382,9 @@ def distil_chunks(
                     stopped_for_budget = True
                     break
 
+                if made_api_call and request_delay_s > 0.0:
+                    sleep_fn(request_delay_s)
+
                 raw_content, in_toks, out_toks = _call_teacher_api(
                     http_client,
                     provider_cfg["base_url"],
@@ -356,7 +392,11 @@ def distil_chunks(
                     resolved_model,
                     messages,
                     temperature,
+                    max_http_retries=max_http_retries,
+                    base_retry_delay_s=base_retry_delay_s,
+                    sleep_fn=sleep_fn,
                 )
+                made_api_call = True
                 attempts_used = attempt
                 call_cost = _calculate_cost_usd(in_toks, out_toks, input_price, output_price)
                 stats.input_tokens += in_toks

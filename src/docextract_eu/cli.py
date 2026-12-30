@@ -158,22 +158,42 @@ def distil(
     provider: str = typer.Option("deepseek", help="Teacher provider: deepseek or openrouter."),
     model: str | None = typer.Option(None, help="Optional teacher model ID override."),
     max_cost_usd: float = typer.Option(2.0, help="Hard USD spending cap for this run."),
+    request_delay: float = typer.Option(
+        0.0, help="Delay in seconds between API calls (useful for free routes)."
+    ),
+    limit: int | None = typer.Option(None, help="Optional maximum number of chunks to process."),
     dry_run: bool = typer.Option(True, help="Estimate cost without making API calls."),
 ) -> None:
     """Distil structured extraction targets with quote verification and a cost cap."""
+    import httpx
+
     from docextract_eu.dataset.distil import distil_chunks
     from docextract_eu.ingest.base import load_jsonl
     from docextract_eu.schema import DocumentChunk
 
     chunks = load_jsonl(DocumentChunk, chunks_path)
-    pairs, stats = distil_chunks(
-        chunks=chunks,
-        provider=provider,
-        model=model,
-        cache_path=cache_path,
-        max_cost_usd=max_cost_usd,
-        dry_run=dry_run,
-    )
+    if limit is not None:
+        chunks = chunks[:limit]
+    try:
+        pairs, stats = distil_chunks(
+            chunks=chunks,
+            provider=provider,
+            model=model,
+            cache_path=cache_path,
+            max_cost_usd=max_cost_usd,
+            request_delay_s=request_delay,
+            dry_run=dry_run,
+        )
+    except httpx.HTTPStatusError as exc:
+        body = exc.response.text.strip()[:400]
+        typer.echo(
+            f"HTTP {exc.response.status_code} from teacher API: {body or exc}\n"
+            f"Completed chunks remain cached in {cache_path}. "
+            "Try re-running later with --request-delay, switching to another model, "
+            "or using --provider deepseek.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
     if not dry_run and pairs:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with output_path.open("w", encoding="utf-8") as handle:

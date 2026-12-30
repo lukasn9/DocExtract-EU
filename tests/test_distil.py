@@ -420,3 +420,88 @@ def test_openrouter_free_model_zero_cost(tmp_path: Path) -> None:
     assert stats.passed_first_try == 1
     assert stats.budget_stopped == 0
     assert stats.estimated_cost_usd == 0.0
+
+
+def test_http_429_retries_with_retry_after(tmp_path: Path) -> None:
+    chunk = _make_chunk()
+    cache_path = tmp_path / "cache.jsonl"
+    sleeps: list[float] = []
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "1.5"}, json={"error": "rate limit"})
+        return httpx.Response(
+            200,
+            json=_mock_response(
+                json.dumps(
+                    _valid_payload("likely to result in a high risk to the rights and freedoms")
+                ),
+                1000,
+                300,
+            ),
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        results, stats = distil_chunks(
+            [chunk],
+            provider="openrouter",
+            model="z-ai/glm-5.3:free",
+            cache_path=cache_path,
+            max_cost_usd=0.0,
+            client=client,
+            api_key="or-test-key",
+            sleep_fn=sleeps.append,
+        )
+    finally:
+        client.close()
+
+    assert calls == 2
+    assert sleeps == [1.5]
+    assert len(results) == 1
+    assert stats.passed_first_try == 1
+
+
+def test_request_delay_between_api_calls(tmp_path: Path) -> None:
+    quote_1 = "likely to result in a high risk"
+    quote_2 = "shall carry out an assessment"
+    chunk_1 = _make_chunk(
+        chunk_id="c1",
+        text=f"Article 35. Processing is {quote_1} to natural persons.",
+    )
+    chunk_2 = _make_chunk(
+        chunk_id="c2",
+        text=f"Article 35. The controller {quote_2} of the processing.",
+    )
+    cache_path = tmp_path / "cache.jsonl"
+    sleeps: list[float] = []
+    quotes = [quote_1, quote_2]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_mock_response(json.dumps(_valid_payload(quotes.pop(0))), 500, 200),
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        results, stats = distil_chunks(
+            [chunk_1, chunk_2],
+            provider="openrouter",
+            model="z-ai/glm-5.3:free",
+            cache_path=cache_path,
+            max_cost_usd=0.0,
+            client=client,
+            api_key="or-test-key",
+            request_delay_s=2.5,
+            sleep_fn=sleeps.append,
+        )
+    finally:
+        client.close()
+
+    assert len(results) == 2
+    assert stats.passed_first_try == 2
+    assert sleeps == [2.5]
