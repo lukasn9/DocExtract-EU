@@ -1,0 +1,217 @@
+# Evaluation baseline specifications for DocExtract-EU.
+# Each entry matches ModelSpec in docextract_eu.eval.runners.
+# Set the referenced API key environment variables before running remote providers.
+
+models:
+  # Student models: base checkpoints (pre-tuning, unconstrained decoding)
+  - name: ministral3-3b-base
+    provider: local_hf
+    model_id: mistralai/Ministral-3-3B-Instruct-2512
+    base_url: null
+    api_key_env: null
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: null
+    lora_path: null
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+
+  - name: ministral3-8b-base
+    provider: local_hf
+    model_id: mistralai/Ministral-3-8B-Instruct-2512
+    base_url: null
+    api_key_env: null
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: null
+    lora_path: null
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+
+  - name: qwen3-4b-base
+    provider: local_hf
+    model_id: Qwen/Qwen3-4B
+    base_url: null
+    api_key_env: null
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: false
+    lora_path: null
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+
+  - name: qwen3-8b-base
+    provider: local_hf
+    model_id: Qwen/Qwen3-8B
+    base_url: null
+    api_key_env: null
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: false
+    lora_path: null
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+
+  # Student models: fine-tuned LoRA adapters (unconstrained decoding)
+  - name: ministral3-3b-lora
+    provider: local_hf
+    model_id: mistralai/Ministral-3-3B-Instruct-2512
+    base_url: null
+    api_key_env: null
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: null
+    lora_path: outputs/ministral3_3b/adapter
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+
+  - name: ministral3-8b-lora
+    provider: local_hf
+    model_id: mistralai/Ministral-3-8B-Instruct-2512
+    base_url: null
+    api_key_env: null
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: null
+    lora_path: outputs/ministral3_8b/adapter
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+
+  - name: qwen3-4b-lora
+    provider: local_hf
+    model_id: Qwen/Qwen3-4B
+    base_url: null
+    api_key_env: null
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: false
+    lora_path: outputs/qwen3_4b/adapter
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+
+  - name: qwen3-8b-lora
+    provider: local_hf
+    model_id: Qwen/Qwen3-8B
+    base_url: null
+    api_key_env: null
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: false
+    lora_path: outputs/qwen3_8b/adapter
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+
+  # Student 8B ablation: structured decoding (guided_json: true)
+  - name: ministral3-8b-lora-guided
+    provider: local_hf
+    model_id: mistralai/Ministral-3-8B-Instruct-2512
+    base_url: null
+    api_key_env: null
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: true
+    enable_thinking: null
+    lora_path: outputs/ministral3_8b/adapter
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+
+  - name: qwen3-8b-lora-guided
+    provider: local_hf
+    model_id: Qwen/Qwen3-8B
+    base_url: null
+    api_key_env: null
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: true
+    enable_thinking: false
+    lora_path: outputs/qwen3_8b/adapter
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+
+  # Larger open-weight baselines (via OpenRouter or local vLLM endpoint)
+  - name: ministral3-14b-openrouter
+    provider: openai_compat
+    model_id: mistralai/Ministral-3-14B-Instruct-2512
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: null
+    lora_path: null
+    input_cost_per_1m: 0.20
+    output_cost_per_1m: 0.20
+
+  - name: qwen3-32b-openrouter
+    provider: openai_compat
+    model_id: Qwen/Qwen3-32B
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: false
+    lora_path: null
+    input_cost_per_1m: 0.27
+    output_cost_per_1m: 0.27
+
+  - name: llama3-3-70b-openrouter
+    provider: openai_compat
+    model_id: meta-llama/Llama-3.3-70B-Instruct
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: null
+    lora_path: null
+    input_cost_per_1m: 0.39
+    output_cost_per_1m: 0.39
+
+  # Small commercial baselines
+  - name: claude-haiku-3-5
+    provider: anthropic
+    model_id: claude-3-5-haiku-latest
+    base_url: null
+    api_key_env: ANTHROPIC_API_KEY
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: null
+    lora_path: null
+    input_cost_per_1m: 0.80
+    output_cost_per_1m: 4.00
+
+  - name: gemini-2-5-flash
+    provider: gemini
+    model_id: gemini-2.5-flash
+    base_url: null
+    api_key_env: GEMINI_API_KEY
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: null
+    lora_path: null
+    input_cost_per_1m: 0.15
+    output_cost_per_1m: 0.60
+
+  - name: gpt-4o-mini
+    provider: openai_compat
+    model_id: gpt-4o-mini
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    temperature: 0.1
+    max_tokens: 1200
+    guided_json: false
+    enable_thinking: null
+    lora_path: null
+    input_cost_per_1m: 0.15
+    output_cost_per_1m: 0.60
