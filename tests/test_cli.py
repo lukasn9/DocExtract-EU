@@ -192,3 +192,29 @@ def test_training_notebook_qlora_merge_and_baseline_paths() -> None:
     for entry in raw["models"]:
         if entry["lora_path"] is not None:
             assert entry["lora_path"] in train_outputs
+
+
+def test_load_dotenv_file(tmp_path: Path, monkeypatch) -> None:
+    from docextract_eu.cli import load_dotenv_file
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# comment line\n"
+        "\n"
+        "TEST_UNQUOTED=abc123\n"
+        'TEST_DOUBLE="quoted value"\n'
+        "TEST_SINGLE='single value'\n"
+        "TEST_EXISTING=from_file\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("TEST_UNQUOTED", raising=False)
+    monkeypatch.delenv("TEST_DOUBLE", raising=False)
+    monkeypatch.delenv("TEST_SINGLE", raising=False)
+    monkeypatch.setenv("TEST_EXISTING", "from_shell")
+
+    load_dotenv_file(env_file)
+
+    assert __import__("os").environ["TEST_UNQUOTED"] == "abc123"
+    assert __import__("os").environ["TEST_DOUBLE"] == "quoted value"
+    assert __import__("os").environ["TEST_SINGLE"] == "single value"
+    assert __import__("os").environ["TEST_EXISTING"] == "from_shell"

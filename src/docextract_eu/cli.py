@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Annotated
 
@@ -16,6 +17,29 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(review_app, name="benchmark")
+
+
+def load_dotenv_file(path: Path = Path(".env")) -> None:
+    """Load key=value pairs from a local .env file without overriding existing env vars."""
+    if not path.is_file():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key:
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
+@app.callback()
+def _init_env() -> None:
+    load_dotenv_file()
 
 
 @app.command()
