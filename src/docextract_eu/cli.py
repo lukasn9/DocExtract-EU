@@ -307,6 +307,86 @@ def train(
     typer.echo(json.dumps(summary, indent=2))
 
 
+@app.command(name="export-gguf")
+def export_gguf(
+    adapter_dir: Annotated[Path, typer.Argument(help="Path to trained LoRA adapter directory.")],
+    merged_dir: Annotated[Path, typer.Argument(help="Output directory for merged BF16 weights.")],
+    output_gguf: Annotated[
+        Path | None, typer.Option(help="Final quantised GGUF output path.")
+    ] = None,
+    llama_cpp_dir: Annotated[
+        Path | None, typer.Option(help="Path to local llama.cpp checkout.")
+    ] = None,
+    base_model: str | None = typer.Option(None, help="Optional base Hugging Face model override."),
+    quant: str | None = typer.Option(
+        None,
+        help="Base GGUF quantisation type (defaults to the recipe's default_quant).",
+    ),
+    recipe: str = typer.Option(
+        "sota_extraction",
+        help="Quantisation recipe: sota_extraction, sota_compact, or default.",
+    ),
+    outtype: str = typer.Option("bf16", help="Intermediate unquantised GGUF dtype."),
+    work_dir: Annotated[
+        Path | None,
+        typer.Option(help="Optional scratch directory for the intermediate unquantised GGUF."),
+    ] = None,
+    keep_unquantised: bool = typer.Option(
+        False, help="Retain the intermediate unquantised GGUF after quantisation."
+    ),
+    calibration_sft: Annotated[
+        Path | None,
+        typer.Option(
+            help="SFT JSONL file used to build a balanced EN/NL imatrix calibration corpus."
+        ),
+    ] = None,
+    calibration_file: Annotated[
+        Path | None,
+        typer.Option(help="Pre-built plain-text calibration file for llama-imatrix."),
+    ] = None,
+    general_text: Annotated[
+        Path | None,
+        typer.Option(
+            help="Optional general prose/code file mixed into the imatrix calibration corpus."
+        ),
+    ] = None,
+    imatrix_path: Annotated[
+        Path | None,
+        typer.Option(help="Output or pre-computed imatrix GGUF path."),
+    ] = None,
+    imatrix_chunks: int = typer.Option(100, help="Max calibration chunks for llama-imatrix."),
+    imatrix_ctx_size: int = typer.Option(512, help="Context window for llama-imatrix (-c)."),
+    n_gpu_layers: int | None = typer.Option(
+        None, help="Optional GPU layers passed to llama-imatrix (-ngl)."
+    ),
+    dry_run: bool = typer.Option(False, help="Print export and server commands without executing."),
+) -> None:
+    """Merge a LoRA adapter in BF16 and export an imatrix mixed-precision GGUF."""
+    from docextract_eu.train.export_gguf import export_lora_to_gguf
+
+    summary = export_lora_to_gguf(
+        adapter_dir=adapter_dir,
+        merged_dir=merged_dir,
+        output_gguf=output_gguf,
+        base_model=base_model,
+        llama_cpp_dir=llama_cpp_dir,
+        quant_type=quant,
+        outtype=outtype,
+        recipe=recipe,
+        calibration_sft=calibration_sft,
+        calibration_file=calibration_file,
+        general_text_path=general_text,
+        imatrix_path=imatrix_path,
+        imatrix_chunks=imatrix_chunks,
+        imatrix_ctx_size=imatrix_ctx_size,
+        n_gpu_layers=n_gpu_layers,
+        work_dir=work_dir,
+        keep_unquantised=keep_unquantised,
+        dry_run=dry_run,
+    )
+    typer.echo(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
 @app.command()
 def report(
     metrics_dir: Annotated[Path, typer.Argument(help="Directory of EvaluationMetrics JSON files.")],

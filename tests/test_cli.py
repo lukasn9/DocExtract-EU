@@ -31,6 +31,7 @@ def test_cli_help_lists_subcommands() -> None:
         "format-sft",
         "benchmark",
         "train",
+        "export-gguf",
         "report",
     ):
         assert command in result.output
