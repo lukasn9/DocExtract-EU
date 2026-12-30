@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+from typing import Annotated
+
 import typer
+
+from docextract_eu.benchmark.review_cli import review_app
 
 app = typer.Typer(
     name="docextract",
     help="Tools for DocExtract-EU corpus ingestion, benchmarking, fine-tuning, and evaluation.",
     no_args_is_help=True,
 )
+app.add_typer(review_app, name="benchmark")
 
 
 @app.command()
@@ -17,6 +24,100 @@ def version() -> None:
     from docextract_eu import __version__
 
     typer.echo(__version__)
+
+
+@app.command()
+def split(
+    chunks_path: Annotated[Path, typer.Argument(help="JSONL file of DocumentChunk records.")],
+    output_dir: Annotated[
+        Path, typer.Argument(help="Directory for train, val, and benchmark JSONL.")
+    ],
+    seed: int = typer.Option(42, help="Deterministic shuffle seed."),
+) -> None:
+    """Split chunks by document family and run leakage checks."""
+    from docextract_eu.dataset.splits import assign_splits, verify_no_leakage
+    from docextract_eu.ingest.base import load_jsonl, save_jsonl
+    from docextract_eu.schema import DocumentChunk
+
+    chunks = load_jsonl(DocumentChunk, chunks_path)
+    assignment = assign_splits(chunks, seed=seed)
+    report = verify_no_leakage(assignment.train, assignment.benchmark)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    save_jsonl(assignment.train, output_dir / "train.jsonl")
+    save_jsonl(assignment.val, output_dir / "val.jsonl")
+    save_jsonl(assignment.benchmark, output_dir / "benchmark.jsonl")
+    typer.echo(
+        f"train={len(assignment.train)} val={len(assignment.val)} "
+        f"benchmark={len(assignment.benchmark)} leakage_passed={report.passed}"
+    )
+
+
+@app.command()
+def distil(
+    chunks_path: Annotated[Path, typer.Argument(help="JSONL file of DocumentChunk records.")],
+    output_path: Annotated[Path, typer.Argument(help="Output JSONL for verified extractions.")],
+    cache_path: Annotated[Path, typer.Argument(help="Persistent teacher response cache JSONL.")],
+    provider: str = typer.Option("deepseek", help="Teacher provider: deepseek or openrouter."),
+    model: str | None = typer.Option(None, help="Optional teacher model ID override."),
+    max_cost_usd: float = typer.Option(2.0, help="Hard USD spending cap for this run."),
+    dry_run: bool = typer.Option(True, help="Estimate cost without making API calls."),
+) -> None:
+    """Distil structured extraction targets with quote verification and a cost cap."""
+    from docextract_eu.dataset.distil import distil_chunks
+    from docextract_eu.ingest.base import load_jsonl
+    from docextract_eu.schema import DocumentChunk
+
+    chunks = load_jsonl(DocumentChunk, chunks_path)
+    pairs, stats = distil_chunks(
+        chunks=chunks,
+        provider=provider,
+        model=model,
+        cache_path=cache_path,
+        max_cost_usd=max_cost_usd,
+        dry_run=dry_run,
+    )
+    if not dry_run and pairs:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with output_path.open("w", encoding="utf-8") as handle:
+            for chunk, result in pairs:
+                payload = {
+                    "chunk_id": chunk.chunk_id,
+                    "chunk": chunk.model_dump(mode="json"),
+                    "result": result.model_dump(mode="json"),
+                }
+                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    typer.echo(stats.model_dump_json(indent=2))
+
+
+@app.command()
+def train(
+    config: Annotated[Path, typer.Argument(help="Path to a YAML training config.")],
+    dry_run: bool = typer.Option(False, help="Validate config and dataset without training."),
+) -> None:
+    """Run LoRA or QLoRA fine-tuning from a YAML config."""
+    from docextract_eu.train.sft import load_train_config, run_sft
+
+    cfg = load_train_config(config)
+    summary = run_sft(cfg, dry_run=dry_run)
+    typer.echo(json.dumps(summary, indent=2))
+
+
+@app.command()
+def report(
+    metrics_dir: Annotated[Path, typer.Argument(help="Directory of EvaluationMetrics JSON files.")],
+    output_dir: Annotated[Path, typer.Argument(help="Directory for Markdown, LaTeX, and plots.")],
+    no_plots: bool = typer.Option(False, help="Skip matplotlib chart generation."),
+) -> None:
+    """Generate leaderboard Markdown, LaTeX tables, and optional charts."""
+    from docextract_eu.analysis.report import generate_report_bundle
+    from docextract_eu.eval.metrics import EvaluationMetrics
+
+    metrics: list[EvaluationMetrics] = []
+    for path in sorted(metrics_dir.glob("*.json")):
+        metrics.append(EvaluationMetrics.model_validate_json(path.read_text(encoding="utf-8")))
+    written = generate_report_bundle(metrics, output_dir, make_plots=not no_plots)
+    for name, path in written.items():
+        typer.echo(f"{name}: {path}")
 
 
 if __name__ == "__main__":
