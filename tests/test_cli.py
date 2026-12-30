@@ -23,7 +23,16 @@ runner = CliRunner()
 def test_cli_help_lists_subcommands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    for command in ("version", "benchmark", "split", "distil", "train", "report"):
+    for command in (
+        "version",
+        "ingest",
+        "split",
+        "distil",
+        "format-sft",
+        "benchmark",
+        "train",
+        "report",
+    ):
         assert command in result.output
 
 
@@ -100,3 +109,86 @@ def test_baselines_yaml_validates_against_model_spec() -> None:
     for entry in models:
         spec = ModelSpec.model_validate(entry)
         assert spec.name
+
+
+def test_cli_format_sft_writes_all_families(tmp_path: Path) -> None:
+    chunk = DocumentChunk(
+        chunk_id="c1",
+        doc_id="d1",
+        doc_family_id="fam1",
+        title="GDPR",
+        doc_type="regulation",
+        language="en",
+        section_heading="Article 35",
+        text="Article 35 requires a DPIA for large-scale monitoring.",
+        char_count=53,
+        approx_tokens=14,
+        sha256="b" * 64,
+    )
+    target = ExtractionResult(
+        document=DocumentMetadata(
+            title="GDPR",
+            doc_type="regulation",
+            language="en",
+            effective_date="2018-05-25",
+            applicability_status="in_force",
+        ),
+        fields=[
+            ExtractedField(
+                field_name="dpia_required_trigger",
+                value="Large-scale monitoring",
+                obligation_type="conditional",
+                status="extracted",
+                evidence=Evidence(article="Art. 35", recital=None, quote="large-scale monitoring"),
+                needs_human_review=False,
+            )
+        ],
+        summary=Summary(executive_bullets=["Requires a DPIA."], open_questions=[]),
+    )
+    distil_path = tmp_path / "distil.jsonl"
+    distil_path.write_text(
+        json.dumps(
+            {
+                "chunk_id": chunk.chunk_id,
+                "chunk": chunk.model_dump(mode="json"),
+                "result": target.model_dump(mode="json"),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "sft"
+    result = runner.invoke(
+        app,
+        ["format-sft", str(distil_path), str(out_dir), "--split-name", "train"],
+    )
+    assert result.exit_code == 0, result.output
+    for fam in ("ministral3_3b", "ministral3_8b", "qwen3_4b", "qwen3_8b"):
+        assert (out_dir / fam / "train.jsonl").is_file()
+
+
+def test_training_notebook_qlora_merge_and_baseline_paths() -> None:
+    nb_path = REPO_ROOT / "notebooks/training.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    select_cell = next(c for c in nb["cells"] if c.get("id") == "select-config")
+    ns: dict[str, object] = {}
+    exec("".join(select_cell["source"]), ns)
+    merged = ns["merged_cfg"]
+    assert isinstance(merged, dict)
+    assert merged["model_name"] == "mistralai/Ministral-3-3B-Instruct-2512-BF16"
+    assert merged["target_family"] == "ministral3_3b"
+    assert merged["load_in_4bit"] is True
+    assert merged["output_dir"] == "outputs/ministral3_3b_lora_qlora"
+
+    save_cell = next(c for c in nb["cells"] if c.get("id") == "save-summary")
+    assert "adapter_config.json" in "".join(save_cell["source"])
+
+    train_outputs = set()
+    for name in ("ministral3_3b.yaml", "ministral3_8b.yaml", "qwen3_4b.yaml", "qwen3_8b.yaml"):
+        cfg = yaml.safe_load((REPO_ROOT / "configs/train" / name).read_text(encoding="utf-8"))
+        train_outputs.add(cfg["output_dir"])
+    raw = yaml.safe_load((REPO_ROOT / "configs/eval/baselines.yaml").read_text(encoding="utf-8"))
+    for entry in raw["models"]:
+        if entry["lora_path"] is not None:
+            assert entry["lora_path"] in train_outputs

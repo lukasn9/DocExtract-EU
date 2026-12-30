@@ -27,6 +27,80 @@ def version() -> None:
 
 
 @app.command()
+def ingest(
+    output_path: Annotated[Path, typer.Argument(help="Output JSONL for DocumentChunk records.")],
+    sources: str = typer.Option("eurlex,overheid", help="Comma-separated sources to fetch."),
+    min_tokens: int = typer.Option(400, help="Minimum target chunk size in approximate tokens."),
+    max_tokens: int = typer.Option(5000, help="Maximum target chunk size in approximate tokens."),
+    limit: int | None = typer.Option(None, help="Optional max number of documents to fetch."),
+) -> None:
+    """Fetch public EU/NL statutory texts and chunk them into JSONL."""
+    from docextract_eu.ingest.base import save_jsonl
+    from docextract_eu.ingest.chunker import chunk_document
+    from docextract_eu.ingest.eurlex import EURLEX_SOURCES, fetch_eurlex_document
+    from docextract_eu.ingest.overheid import OVERHEID_SOURCES, fetch_overheid_document
+    from docextract_eu.schema import DocumentChunk
+
+    selected = {part.strip().lower() for part in sources.split(",") if part.strip()}
+    descriptors = []
+    if "eurlex" in selected:
+        descriptors.extend((desc, fetch_eurlex_document) for desc in EURLEX_SOURCES)
+    if "overheid" in selected:
+        descriptors.extend((desc, fetch_overheid_document) for desc in OVERHEID_SOURCES)
+    if not descriptors:
+        raise typer.BadParameter("No valid sources selected. Choose from: eurlex, overheid.")
+    if limit is not None:
+        descriptors = descriptors[:limit]
+
+    all_chunks: list[DocumentChunk] = []
+    for desc, fetcher in descriptors:
+        doc = fetcher(desc)
+        all_chunks.extend(chunk_document(doc, min_tokens=min_tokens, max_tokens=max_tokens))
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    save_jsonl(all_chunks, output_path)
+    typer.echo(f"documents={len(descriptors)} chunks={len(all_chunks)} output={output_path}")
+
+
+@app.command(name="format-sft")
+def format_sft(
+    distil_path: Annotated[
+        Path, typer.Argument(help="JSONL output produced by docextract distil.")
+    ],
+    output_dir: Annotated[Path, typer.Argument(help="Root directory for SFT JSONL files.")],
+    split_name: str = typer.Option("train", help="Split filename stem (e.g. train or val)."),
+    family: str = typer.Option("all", help="Target family name or 'all' for all four students."),
+) -> None:
+    """Convert verified distillation records into chat SFT JSONL per model family."""
+    from docextract_eu.dataset.format_sft import MODEL_FAMILIES, write_sft_jsonl
+    from docextract_eu.schema import DocumentChunk, ExtractionResult
+
+    if family == "all":
+        families = list(MODEL_FAMILIES.keys())
+    elif family in MODEL_FAMILIES:
+        families = [family]
+    else:
+        valid = ", ".join(["all", *MODEL_FAMILIES.keys()])
+        raise typer.BadParameter(f"Unknown family {family!r}. Expected one of: {valid}.")
+
+    pairs: list[tuple[DocumentChunk, ExtractionResult]] = []
+    with distil_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            record = json.loads(stripped)
+            chunk = DocumentChunk.model_validate(record["chunk"])
+            result = ExtractionResult.model_validate(record["result"])
+            pairs.append((chunk, result))
+
+    for target_family in families:
+        target_path = output_dir / target_family / f"{split_name}.jsonl"
+        count = write_sft_jsonl(pairs, target_path, target_family=target_family)
+        typer.echo(f"family={target_family} records={count} output={target_path}")
+
+
+@app.command()
 def split(
     chunks_path: Annotated[Path, typer.Argument(help="JSONL file of DocumentChunk records.")],
     output_dir: Annotated[
