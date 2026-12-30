@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
+import warnings
 
 import httpx
-from bs4 import BeautifulSoup, NavigableString, Tag
+from bs4 import BeautifulSoup, NavigableString, Tag, XMLParsedAsHTMLWarning
 
 from docextract_eu.ingest.base import SourceDescriptor, build_source_document, normalize_whitespace
 from docextract_eu.schema import SourceDocument
@@ -433,12 +434,34 @@ def _clean_line(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", normalised).strip()
 
 
+_DOCVARS_RE = re.compile(
+    r"^all docVars name and value:.*?(?=\n\n(?:EUROPEAN COMMISSION|EUROPESE COMMISSIE|"
+    r"Brussels,|Brussel,|Proposal for|Voorstel voor)|\Z)",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _join_inline_parts(left: str, right: str) -> str:
+    if not left:
+        return right
+    if not right:
+        return left
+    if left[-1].isspace() or right[0].isspace():
+        return left + right
+    if (left[-1].isalnum() or left[-1] in ".,;:!?)\"'") and right[0].isalnum():
+        return f"{left} {right}"
+    return left + right
+
+
 def _extract_inline_text(node: Tag | NavigableString) -> str:
     if isinstance(node, NavigableString):
         return str(node)
     if node.name == "br":
         return _BR_SENTINEL
-    return "".join(_extract_inline_text(child) for child in node.children)
+    result = ""
+    for child in node.children:
+        result = _join_inline_parts(result, _extract_inline_text(child))
+    return result
 
 
 def _extract_table_row(row: Tag) -> list[str]:
@@ -460,7 +483,9 @@ def _collect_blocks(node: Tag, blocks: list[str]) -> None:
     def flush_inline() -> None:
         if not inline_buffer:
             return
-        raw = "".join(inline_buffer)
+        raw = ""
+        for part in inline_buffer:
+            raw = _join_inline_parts(raw, part)
         inline_buffer.clear()
         for line in raw.split(_BR_SENTINEL):
             cleaned = _clean_line(line)
@@ -493,7 +518,9 @@ def parse_eurlex_html(
     retrieved_at: str | None = None,
 ) -> SourceDocument:
     """Parse EUR-Lex HTML into a validated SourceDocument preserving article and recital labels."""
-    soup = BeautifulSoup(html, "lxml")
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
+        soup = BeautifulSoup(html, "lxml")
     _strip_boilerplate(soup)
 
     root = (
@@ -506,7 +533,14 @@ def parse_eurlex_html(
 
     blocks: list[str] = []
     _collect_blocks(root, blocks)
+    if blocks and blocks[0].lower().startswith("avis juridique important"):
+        blocks = blocks[1:]
+        if blocks and blocks[0] == "|":
+            blocks = blocks[1:]
+
     raw_text = normalize_whitespace("\n\n".join(blocks))
+    raw_text = _DOCVARS_RE.sub("", raw_text).lstrip()
+    raw_text = normalize_whitespace(raw_text)
     if not raw_text:
         raise ValueError(f"No extractable text found in EUR-Lex HTML for {desc.doc_id}")
 

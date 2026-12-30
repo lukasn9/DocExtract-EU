@@ -84,19 +84,38 @@ def parse_ai_office_pdf(
     return build_source_document(desc=desc, raw_text=text, retrieved_at=retrieved_at)
 
 
-def _find_ai_office_pdf_url(html: str, base_url: str) -> str | None:
+def _find_ai_office_pdf_urls(html: str, base_url: str) -> list[str]:
     soup = BeautifulSoup(html, "lxml")
+    english_candidates: list[str] = []
+    other_candidates: list[str] = []
+
     for tag in soup.find_all("a", href=True):
         href = str(tag.get("href", "")).strip()
         if not href:
             continue
         lowered = href.lower()
-        if ".pdf" not in lowered and "document/download" not in lowered:
+        if (
+            ".pdf" not in lowered
+            and "document/download" not in lowered
+            and "newsroom/dae/redirection/document/" not in lowered
+        ):
             continue
         full_url = urljoin(base_url, href)
-        if "ec.europa.eu" in full_url.lower():
-            return full_url
-    return None
+        if "ec.europa.eu" not in full_url.lower():
+            continue
+        if full_url in english_candidates or full_url in other_candidates:
+            continue
+
+        context_text = tag.get_text(" ", strip=True)
+        if tag.parent is not None and len(tag.parent.find_all("a", href=True)) == 1:
+            context_text = f"{context_text} {tag.parent.get_text(' ', strip=True)}"
+
+        if "english" in context_text.lower() or "(en)" in context_text.lower():
+            english_candidates.append(full_url)
+        else:
+            other_candidates.append(full_url)
+
+    return [*english_candidates, *other_candidates]
 
 
 def fetch_ai_office_document(
@@ -104,7 +123,7 @@ def fetch_ai_office_document(
     client: httpx.Client | None = None,
     timeout: float = 30.0,
 ) -> SourceDocument:
-    """Fetch an EU AI Office publication, preferring linked PDFs when available."""
+    """Fetch an EU AI Office publication, preferring linked English PDFs when available."""
     headers = {"User-Agent": _USER_AGENT}
 
     def _get(session: httpx.Client) -> SourceDocument:
@@ -119,8 +138,7 @@ def fetch_ai_office_document(
         if "application/pdf" in content_type or desc.source_url.lower().endswith(".pdf"):
             return parse_ai_office_pdf(response.content, desc)
 
-        pdf_url = _find_ai_office_pdf_url(response.text, str(response.url))
-        if pdf_url:
+        for pdf_url in _find_ai_office_pdf_urls(response.text, str(response.url))[:5]:
             pdf_resp = session.get(
                 pdf_url,
                 headers=headers,

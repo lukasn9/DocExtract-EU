@@ -149,6 +149,19 @@ def test_single_oversized_paragraph_kept_intact() -> None:
     assert chunks[1].approx_tokens > 200
 
 
+def test_single_oversized_multi_sentence_paragraph_is_split() -> None:
+    sentences = [
+        f"Sentence {i} states a clear compliance requirement for data controllers."
+        for i in range(60)
+    ]
+    huge = " ".join(sentences)
+    doc = _make_doc(f"Article 1\n\n{huge}", doc_id="huge-sentences")
+
+    chunks = chunk_document(doc, min_tokens=50, max_tokens=250)
+    assert len(chunks) >= 3
+    assert all(c.approx_tokens <= 250 for c in chunks)
+
+
 def test_short_single_section_document_kept_intact() -> None:
     doc = _make_doc("Short compliance notice without any headings.", doc_id="short-1")
     chunks = chunk_document(doc, min_tokens=400, max_tokens=5000)

@@ -53,6 +53,63 @@ def _split_into_sections(text: str) -> list[tuple[str, str]]:
     return sections
 
 
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _split_long_unit(unit: str, max_tokens: int, separator: str) -> list[str]:
+    if estimate_tokens(unit) <= max_tokens:
+        return [unit]
+
+    words = unit.split()
+    chunks: list[str] = []
+    buffer: list[str] = []
+    for word in words:
+        candidate = " ".join([*buffer, word])
+        if buffer and estimate_tokens(candidate) > max_tokens:
+            chunks.append(" ".join(buffer))
+            buffer = [word]
+        else:
+            buffer.append(word)
+    if buffer:
+        chunks.append(" ".join(buffer))
+    return chunks
+
+
+def _split_oversized_paragraph(paragraph: str, max_tokens: int) -> list[str]:
+    if estimate_tokens(paragraph) <= max_tokens:
+        return [paragraph]
+
+    lines = [line.strip() for line in paragraph.split("\n") if line.strip()]
+    units: list[str] = []
+    if len(lines) > 1:
+        for line in lines:
+            if estimate_tokens(line) <= max_tokens:
+                units.append(line)
+            else:
+                units.extend(_split_oversized_paragraph(line, max_tokens))
+    else:
+        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(paragraph) if s.strip()]
+        if len(sentences) > 1:
+            for sentence in sentences:
+                units.extend(_split_long_unit(sentence, max_tokens, " "))
+        else:
+            units.extend(_split_long_unit(paragraph, max_tokens, " "))
+
+    parts: list[str] = []
+    buffer: list[str] = []
+    joiner = "\n" if len(lines) > 1 else " "
+    for unit in units:
+        candidate = joiner.join([*buffer, unit])
+        if buffer and estimate_tokens(candidate) > max_tokens:
+            parts.append(joiner.join(buffer))
+            buffer = [unit]
+        else:
+            buffer.append(unit)
+    if buffer:
+        parts.append(joiner.join(buffer))
+    return parts
+
+
 def _split_oversized_section(
     heading: str,
     text: str,
@@ -61,7 +118,11 @@ def _split_oversized_section(
     if estimate_tokens(text) <= max_tokens:
         return [(heading, text)]
 
-    paragraphs = [part.strip() for part in text.split("\n\n") if part.strip()]
+    raw_paragraphs = [part.strip() for part in text.split("\n\n") if part.strip()]
+    paragraphs: list[str] = []
+    for paragraph in raw_paragraphs:
+        paragraphs.extend(_split_oversized_paragraph(paragraph, max_tokens))
+
     parts: list[tuple[str, str]] = []
     buffer: list[str] = []
 

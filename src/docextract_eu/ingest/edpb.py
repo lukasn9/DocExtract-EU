@@ -321,12 +321,22 @@ def _extract_clean_html_text(
     return normalize_whitespace("\n\n".join(blocks))
 
 
+_PUA_BULLET_TRANSLATIONS = str.maketrans(
+    {
+        "\uf02d": "- ",
+        "\uf0a7": "- ",
+        "\uf0b7": "- ",
+        "\uf0fc": "- ",
+    }
+)
+
+
 def extract_pdf_text(pdf_bytes: bytes, strip_repeating_lines: bool = True) -> str:
     """Extract text from PDF bytes using PyMuPDF, optionally stripping page chrome."""
     pages_lines: list[list[str]] = []
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as document:
         for page in document:
-            raw_page = page.get_text("text")
+            raw_page = page.get_text("text").translate(_PUA_BULLET_TRANSLATIONS)
             normalised = raw_page.replace("\r\n", "\n").replace("\r", "\n").replace("\u00a0", " ")
             lines = [line.rstrip(" \t") for line in normalised.split("\n")]
             pages_lines.append(lines)

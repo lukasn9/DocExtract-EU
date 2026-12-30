@@ -374,3 +374,60 @@ def test_fetch_ap_ai_office_and_nl_drafts_mocked() -> None:
     with httpx.Client(transport=httpx.MockTransport(nl_handler)) as client:
         nl_doc = fetch_nl_draft_document(nl_desc, client=client, timeout=10.0)
     assert "Wijziging van de UAVG." in nl_doc.raw_text
+
+
+def test_nl_draft_xml_and_ai_office_redirection_and_pua_bullets() -> None:
+    from docextract_eu.ingest.nl_drafts import parse_nl_draft_html
+
+    xml_body = (
+        "\ufeff<?xml version='1.0' encoding='utf-8'?>"
+        "<officiele-publicatie>"
+        "<metadata><brondata>kst-36264-2</brondata></metadata>"
+        "<kamerstuk><kop><titel>Voorstel van wet</titel></kop>"
+        "<artikel><kop>Artikel I</kop><al>De UAVG wordt gewijzigd.</al></artikel>"
+        "</kamerstuk></officiele-publicatie>"
+    )
+    xml_doc = parse_nl_draft_html(xml_body, NL_DRAFT_SOURCES[0])
+    assert "Voorstel van wet" in xml_doc.raw_text
+    assert "De UAVG wordt gewijzigd." in xml_doc.raw_text
+    assert "kst-36264-2" not in xml_doc.raw_text
+
+    pdf_bytes = _build_synthetic_pdf(
+        [
+            ["Header", "English AI Act guidance body text.", "1"],
+            ["Header", "Prohibited practices section two.", "2"],
+            ["Header", "Compliance obligations section three.", "3"],
+        ]
+    )
+    seen: list[str] = []
+
+    def ai_redirect_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen.append(url)
+        if url == AI_OFFICE_SOURCES[0].source_url:
+            html = (
+                "<html><body><main>"
+                "<div><span>French</span>"
+                "<a href='https://ec.europa.eu/newsroom/dae/redirection/document/111'>Download</a>"
+                "</div>"
+                "<div><span>Guidelines (English)</span>"
+                "<a href='https://ec.europa.eu/newsroom/dae/redirection/document/222'>Download</a>"
+                "</div></main></body></html>"
+            )
+            return httpx.Response(200, text=html)
+        assert url.endswith("/222")
+        return httpx.Response(200, content=pdf_bytes, headers={"content-type": "application/pdf"})
+
+    with httpx.Client(transport=httpx.MockTransport(ai_redirect_handler)) as client:
+        ai_doc = fetch_ai_office_document(AI_OFFICE_SOURCES[0], client=client, timeout=10.0)
+    assert "English AI Act guidance body text." in ai_doc.raw_text
+    assert any(u.endswith("/222") for u in seen)
+
+    from docextract_eu.ingest.edpb import _PUA_BULLET_TRANSLATIONS
+
+    raw_with_pua = "\uf0b7 First bullet item. \uf0a7 Second bullet. \uf02d Third bullet."
+    translated = raw_with_pua.translate(_PUA_BULLET_TRANSLATIONS)
+    assert "\uf0b7" not in translated
+    assert "\uf0a7" not in translated
+    assert "\uf02d" not in translated
+    assert "-  First bullet item." in translated or "- First bullet item." in translated

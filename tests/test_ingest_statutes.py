@@ -376,3 +376,20 @@ def test_fetch_overheid_document_uses_mock_transport_and_raises_on_error() -> No
     with httpx.Client(transport=httpx.MockTransport(error_handler)) as client:
         with pytest.raises(httpx.HTTPStatusError):
             fetch_overheid_document(desc, client=client, timeout=10.0)
+
+
+def test_parse_eurlex_strips_docvars_and_legacy_banner_and_preserves_spaces() -> None:
+    desc = EURLEX_DRAFT_SOURCES[0]
+    html = (
+        "<html><body><div id='document1'>"
+        "<p>Avis juridique important</p><p>|</p>"
+        "<p>all docVars name and value:(34),[name=COVERPAGE_EXISTS;value=\"True\"]</p>"
+        "<p>EUROPEAN COMMISSION</p>"
+        "<p><span>COUNCIL</span><span>of 24 October 1995</span><span>on data protection.</span></p>"
+        "</div></body></html>"
+    )
+    doc = parse_eurlex_html(html, desc)
+    assert "all docVars" not in doc.raw_text
+    assert "Avis juridique important" not in doc.raw_text
+    assert "EUROPEAN COMMISSION" in doc.raw_text
+    assert "COUNCIL of 24 October 1995 on data protection." in doc.raw_text
