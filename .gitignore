@@ -10,6 +10,7 @@ data/raw/
 data/interim/
 data/processed/
 checkpoints/
+outputs/
 runs/
 *.egg-info/
 .DS_Store

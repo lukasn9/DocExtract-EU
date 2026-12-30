@@ -242,6 +242,29 @@ def _format_dataset(
     return dataset.map(mapper, remove_columns=dataset.column_names)
 
 
+def _is_multimodal_mistral3(
+    model_name: str,
+    target_family: str,
+    model_type: str | None = None,
+) -> bool:
+    if model_type == "mistral3":
+        return True
+    if target_family.lower().startswith("ministral3"):
+        return True
+    lowered = model_name.lower()
+    return "ministral-3" in lowered or "ministral3" in lowered
+
+
+def _select_model_loader(cfg: TrainConfig, auto_config: Any, transformers_mod: Any) -> Any:
+    model_type = getattr(auto_config, "model_type", None)
+    if _is_multimodal_mistral3(cfg.model_name, cfg.target_family, model_type):
+        for attr in ("AutoModelForImageTextToText", "Mistral3ForConditionalGeneration"):
+            loader = getattr(transformers_mod, attr, None)
+            if loader is not None:
+                return loader
+    return transformers_mod.AutoModelForCausalLM
+
+
 def run_sft(cfg: TrainConfig, dry_run: bool = False) -> dict[str, object]:
     """Validate config and datasets, then optionally run LoRA/QLoRA SFT training."""
     train_stats = validate_sft_jsonl(Path(cfg.train_file))
@@ -266,9 +289,10 @@ def run_sft(cfg: TrainConfig, dry_run: bool = False) -> dict[str, object]:
         }
 
     import torch
+    import transformers
     from datasets import load_dataset
     from peft import LoraConfig
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+    from transformers import AutoConfig, AutoProcessor, AutoTokenizer, BitsAndBytesConfig
     from trl import SFTConfig, SFTTrainer
 
     dtype_map = {
@@ -287,7 +311,11 @@ def run_sft(cfg: TrainConfig, dry_run: bool = False) -> dict[str, object]:
             bnb_4bit_compute_dtype=dtype_map[cfg.bnb_4bit_compute_dtype],
         )
 
-    tokenizer = AutoTokenizer.from_pretrained(cfg.model_name)
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(cfg.model_name)
+    except Exception:
+        processor = AutoProcessor.from_pretrained(cfg.model_name)
+        tokenizer = processor.tokenizer
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -298,7 +326,9 @@ def run_sft(cfg: TrainConfig, dry_run: bool = False) -> dict[str, object]:
     if quantization_config is not None:
         model_kwargs["quantization_config"] = quantization_config
 
-    model = AutoModelForCausalLM.from_pretrained(cfg.model_name, **model_kwargs)
+    auto_config = AutoConfig.from_pretrained(cfg.model_name)
+    model_loader = _select_model_loader(cfg, auto_config, transformers)
+    model = model_loader.from_pretrained(cfg.model_name, **model_kwargs)
     model.config.use_cache = False
 
     raw_datasets = load_dataset(

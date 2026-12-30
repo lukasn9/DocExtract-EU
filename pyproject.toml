@@ -7,7 +7,7 @@ name = "docextract-eu"
 version = "0.1.0"
 description = "EU and Dutch regulatory document extraction and summarisation using small fine-tuned open-weight LLMs."
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.7",
@@ -29,6 +29,7 @@ train = [
     "datasets>=3.0",
     "accelerate>=1.0",
     "bitsandbytes>=0.45",
+    "mistral-common>=1.5",
 ]
 eval = [
     "openai>=1.50",

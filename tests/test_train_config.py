@@ -165,3 +165,13 @@ def test_validate_sft_jsonl_rejects_invalid_assistant_json(tmp_path: Path) -> No
 
     with pytest.raises(ValueError, match="not valid JSON"):
         validate_sft_jsonl(bad_path)
+
+
+def test_is_multimodal_mistral3_detection() -> None:
+    from docextract_eu.train.sft import _is_multimodal_mistral3
+
+    assert _is_multimodal_mistral3("mistralai/Ministral-3-3B-Instruct-2512-BF16", "ministral3_3b")
+    assert _is_multimodal_mistral3("mistralai/Ministral-3-8B-Instruct-2512-BF16", "ministral3_8b")
+    assert _is_multimodal_mistral3("custom/model", "custom", model_type="mistral3")
+    assert not _is_multimodal_mistral3("Qwen/Qwen3-4B", "qwen3_4b")
+    assert not _is_multimodal_mistral3("Qwen/Qwen3-8B", "qwen3_8b")
