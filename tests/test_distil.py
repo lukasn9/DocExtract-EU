@@ -375,3 +375,48 @@ def test_rejected_after_retry_and_cached(tmp_path: Path) -> None:
     assert stats_1.passed_after_retry == 0
     assert results_2 == []
     assert stats_2.cached == 1
+
+
+def test_openrouter_free_model_zero_cost(tmp_path: Path) -> None:
+    chunk = _make_chunk()
+    model_id = "nvidia/nemotron-3-nano-30b-a3b:free"
+    cache_path = tmp_path / "cache.jsonl"
+    requests_seen: list[httpx.Request] = []
+
+    estimate = estimate_distillation_cost([chunk], model=model_id)
+    assert estimate["estimated_cost_usd"] == 0.0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(request)
+        return httpx.Response(
+            200,
+            json=_mock_response(
+                json.dumps(
+                    _valid_payload(
+                        "likely to result in a high risk to the rights and freedoms"
+                    )
+                ),
+                1200,
+                400,
+            ),
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        results, stats = distil_chunks(
+            [chunk],
+            provider="openrouter",
+            model=model_id,
+            cache_path=cache_path,
+            max_cost_usd=0.0,
+            client=client,
+            api_key="or-test-key",
+        )
+    finally:
+        client.close()
+
+    assert len(requests_seen) == 1
+    assert len(results) == 1
+    assert stats.passed_first_try == 1
+    assert stats.budget_stopped == 0
+    assert stats.estimated_cost_usd == 0.0

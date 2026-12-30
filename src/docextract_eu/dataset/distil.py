@@ -77,6 +77,8 @@ def _resolve_pricing(
     table = pricing if pricing is not None else DEFAULT_PRICING_USD_PER_1M
     entry = table.get(model)
     if entry is None:
+        if model.strip().lower().endswith(":free"):
+            return 0.0, 0.0
         entry = DEFAULT_FALLBACK_PRICING_USD_PER_1M
     return float(entry["input"]), float(entry["output"])
 
