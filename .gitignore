@@ -1,0 +1,17 @@
+/docs/
+.env
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+data/raw/
+data/interim/
+data/processed/
+checkpoints/
+runs/
+*.egg-info/
+.DS_Store
+dist/
+build/
