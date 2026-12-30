@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,23 @@ from typing import Any
 from docextract_eu.train.sft import _is_multimodal_mistral3
 
 _ADAPTER_WEIGHT_FILES = ("adapter_model.safetensors", "adapter_model.bin")
+_SIZE_RE = re.compile(r"(?:^|[-_/])(\d+(?:\.\d+)?)b(?:$|[-_/])", re.IGNORECASE)
+
+
+def build_gguf_filename(base_model: str, quant_type: str = "Q4_K_M") -> str:
+    """Build a standardised DocExtract-EU GGUF filename from base model and quant type."""
+    lowered = base_model.lower()
+    if "ministral" in lowered or "mistral" in lowered:
+        family = "M"
+    elif "qwen" in lowered:
+        family = "Q"
+    else:
+        family = "Model"
+
+    size_match = _SIZE_RE.search(base_model)
+    size = f"{size_match.group(1)}B" if size_match else "XB"
+    quant = quant_type.strip().upper()
+    return f"DocExtract-EU-{family}_{size}_{quant}.gguf"
 
 
 def find_first_adapter(outputs_root: Path = Path("outputs")) -> Path:

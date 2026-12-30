@@ -10,6 +10,7 @@ import pytest
 
 from docextract_eu.train.export_gguf import (
     build_gguf_commands,
+    build_gguf_filename,
     export_lora_to_gguf,
     find_first_adapter,
     resolve_base_model,
@@ -109,3 +110,24 @@ def test_find_first_adapter_skips_incomplete_and_finds_valid(tmp_path: Path) -> 
     empty_root.mkdir()
     with pytest.raises(FileNotFoundError, match="No valid LoRA adapter"):
         find_first_adapter(empty_root)
+
+
+@pytest.mark.parametrize(
+    ("base_model", "quant_type", "expected"),
+    [
+        (
+            "mistralai/Ministral-3-3B-Instruct-2512-BF16",
+            "Q4_K_M",
+            "DocExtract-EU-M_3B_Q4_K_M.gguf",
+        ),
+        (
+            "mistralai/Ministral-3-8B-Instruct-2512-BF16",
+            "q8_0",
+            "DocExtract-EU-M_8B_Q8_0.gguf",
+        ),
+        ("Qwen/Qwen3-4B", "Q4_K_M", "DocExtract-EU-Q_4B_Q4_K_M.gguf"),
+        ("Qwen/Qwen3-8B", "Q8_0", "DocExtract-EU-Q_8B_Q8_0.gguf"),
+    ],
+)
+def test_build_gguf_filename(base_model: str, quant_type: str, expected: str) -> None:
+    assert build_gguf_filename(base_model, quant_type) == expected
