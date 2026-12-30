@@ -87,6 +87,9 @@ _BLOCK_TAGS = frozenset(
     }
 )
 
+_BWBR_RE = re.compile(r"BWBR\d+")
+_KOOP_SRU_URL = "https://zoekservice.overheid.nl/sru/Search"
+
 OVERHEID_SOURCES: list[SourceDescriptor] = [
     SourceDescriptor(
         doc_id="overheid_BWBR0040940_nl",
@@ -108,7 +111,76 @@ OVERHEID_SOURCES: list[SourceDescriptor] = [
         language="nl",
         published_date="1998-10-19",
     ),
+    SourceDescriptor(
+        doc_id="overheid_BWBR0022463_nl",
+        doc_family_id="wpg",
+        title="Wet politiegegevens (Wpg)",
+        source_name="wetten.overheid.nl",
+        source_url="https://wetten.overheid.nl/BWBR0022463",
+        doc_type="national_statute",
+        language="nl",
+        published_date="2007-07-21",
+    ),
+    SourceDescriptor(
+        doc_id="overheid_BWBR0041515_nl",
+        doc_family_id="wbni",
+        title="Wet beveiliging netwerk- en informatiesystemen (Wbni)",
+        source_name="wetten.overheid.nl",
+        source_url="https://wetten.overheid.nl/BWBR0041515",
+        doc_type="national_statute",
+        language="nl",
+        published_date="2018-10-17",
+    ),
+    SourceDescriptor(
+        doc_id="overheid_BWBR0045754_nl",
+        doc_family_id="woo",
+        title="Wet open overheid (Woo)",
+        source_name="wetten.overheid.nl",
+        source_url="https://wetten.overheid.nl/BWBR0045754",
+        doc_type="national_statute",
+        language="nl",
+        published_date="2021-10-25",
+    ),
+    SourceDescriptor(
+        doc_id="overheid_BWBR0011468_nl",
+        doc_family_id="wbp_superseded",
+        title="Wet bescherming persoonsgegevens (Wbp, ingetrokken / superseded)",
+        source_name="wetten.overheid.nl",
+        source_url="https://wetten.overheid.nl/BWBR0011468",
+        doc_type="national_statute",
+        language="nl",
+        published_date="2000-07-06",
+    ),
 ]
+
+
+def _extract_bwbr_id(url: str) -> str | None:
+    match = _BWBR_RE.search(url)
+    return match.group(0) if match else None
+
+
+def _resolve_bwb_xml_url(bwbr_id: str, client: httpx.Client, timeout: float) -> str:
+    response = client.get(
+        _KOOP_SRU_URL,
+        params={
+            "operation": "searchRetrieve",
+            "version": "1.2",
+            "x-connection": "BWB",
+            "query": f"dcterms.identifier={bwbr_id}",
+            "maximumRecords": "1",
+        },
+        headers={"User-Agent": _USER_AGENT},
+        timeout=timeout,
+        follow_redirects=True,
+    )
+    response.raise_for_status()
+    soup = BeautifulSoup(response.text, "xml")
+    for tag in soup.find_all(True):
+        if tag.name.lower().endswith("locatie_toestand"):
+            candidate = tag.get_text(strip=True)
+            if candidate.startswith("http"):
+                return candidate
+    raise ValueError(f"Could not resolve BWB XML URL for {bwbr_id}")
 
 
 def _clean_line(text: str) -> str:
@@ -314,11 +386,17 @@ def fetch_overheid_document(
     client: httpx.Client | None = None,
     timeout: float = 30.0,
 ) -> SourceDocument:
-    """Fetch a Wetten.overheid.nl document over HTTP and return its parsed SourceDocument."""
+    """Fetch a Dutch statute via KOOP BWB SRU XML (or direct URL) and parse it."""
     headers = {"User-Agent": _USER_AGENT}
-    if client is not None:
-        response = client.get(
-            desc.source_url,
+
+    def _get(session: httpx.Client) -> SourceDocument:
+        target_url = desc.source_url
+        if not target_url.lower().endswith(".xml") and "wetten.overheid.nl" in target_url.lower():
+            bwbr_id = _extract_bwbr_id(target_url)
+            if bwbr_id:
+                target_url = _resolve_bwb_xml_url(bwbr_id, session, timeout)
+        response = session.get(
+            target_url,
             headers=headers,
             timeout=timeout,
             follow_redirects=True,
@@ -326,7 +404,8 @@ def fetch_overheid_document(
         response.raise_for_status()
         return parse_overheid_html(response.text, desc)
 
+    if client is not None:
+        return _get(client)
+
     with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers) as session:
-        response = session.get(desc.source_url)
-        response.raise_for_status()
-        return parse_overheid_html(response.text, desc)
+        return _get(session)

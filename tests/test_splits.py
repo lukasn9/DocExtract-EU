@@ -11,6 +11,7 @@ from docextract_eu.dataset.splits import (
     LeakageReport,
     SplitAssignment,
     assign_splits,
+    cap_chunks_per_document,
     verify_no_leakage,
 )
 from docextract_eu.schema import DocType, DocumentChunk, Language
@@ -274,3 +275,19 @@ def test_verify_no_leakage_empty_and_validation() -> None:
 
     with pytest.raises(ValueError, match="max_jaccard"):
         verify_no_leakage([chunk], [chunk], max_jaccard=1.5)
+
+
+def test_cap_chunks_per_document_samples_evenly_and_preserves_ends() -> None:
+    chunks = [_make_chunk(f"c{i:02d}", "doc_big", "fam_big") for i in range(100)]
+    small = [_make_chunk(f"s{i:02d}", "doc_small", "fam_small") for i in range(5)]
+
+    capped = cap_chunks_per_document(chunks + small, max_per_doc=10)
+    big_ids = [c.chunk_id for c in capped if c.doc_id == "doc_big"]
+    small_ids = [c.chunk_id for c in capped if c.doc_id == "doc_small"]
+
+    assert len(big_ids) == 10
+    assert big_ids[0] == "c00"
+    assert big_ids[-1] == "c99"
+    assert small_ids == [f"s{i:02d}" for i in range(5)]
+
+    assert len(cap_chunks_per_document(chunks, max_per_doc=0)) == 100

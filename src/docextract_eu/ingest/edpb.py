@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from urllib.parse import urljoin
 
+import httpx
 import pymupdf
 from bs4 import BeautifulSoup, Comment, NavigableString, PageElement, Tag
 
@@ -89,6 +91,8 @@ _EDPB_MAIN_SELECTORS = (
     ".field--name-body",
 )
 
+_USER_AGENT = "DocExtract-EU/0.1 (regulatory research ingestion)"
+
 EDPB_SEED_SOURCES: list[SourceDescriptor] = [
     SourceDescriptor(
         doc_id="edpb-guidelines-05-2020-consent-en",
@@ -121,6 +125,62 @@ EDPB_SEED_SOURCES: list[SourceDescriptor] = [
         published_date=None,
     ),
     SourceDescriptor(
+        doc_id="edpb-guidelines-07-2020-controller-processor-nl",
+        doc_family_id="edpb-guidelines-07-2020-controller-processor",
+        title=(
+            "Richtsnoeren 07/2020 over de begrippen verwerkingsverantwoordelijke "
+            "en verwerker in de AVG"
+        ),
+        source_name="EDPB",
+        source_url="https://www.edpb.europa.eu/our-work-tools/our-documents/guidelines/guidelines-072020-concepts-controller-and-processor-gdpr_nl",
+        doc_type="edpb_guideline",
+        language="nl",
+        published_date=None,
+    ),
+    SourceDescriptor(
+        doc_id="edpb-guidelines-09-2022-breach-notification-en",
+        doc_family_id="edpb-guidelines-09-2022-breach-notification",
+        title="Guidelines 9/2022 on personal data breach notification under GDPR",
+        source_name="EDPB",
+        source_url="https://www.edpb.europa.eu/our-work-tools/our-documents/guidelines/guidelines-92022-personal-data-breach-notification-under_en",
+        doc_type="edpb_guideline",
+        language="en",
+        published_date="2023-03-28",
+    ),
+    SourceDescriptor(
+        doc_id="edpb-guidelines-09-2022-breach-notification-nl",
+        doc_family_id="edpb-guidelines-09-2022-breach-notification",
+        title="Richtsnoeren 9/2022 betreffende de melding van inbreuken onder de AVG",
+        source_name="EDPB",
+        source_url="https://www.edpb.europa.eu/our-work-tools/our-documents/guidelines/guidelines-92022-personal-data-breach-notification-under_nl",
+        doc_type="edpb_guideline",
+        language="nl",
+        published_date="2023-03-28",
+    ),
+    SourceDescriptor(
+        doc_id="edpb-guidelines-03-2018-territorial-scope-en",
+        doc_family_id="edpb-guidelines-03-2018-territorial-scope",
+        title="Guidelines 3/2018 on the territorial scope of the GDPR (Article 3)",
+        source_name="EDPB",
+        source_url="https://www.edpb.europa.eu/our-work-tools/our-documents/guidelines/guidelines-32018-territorial-scope-gdpr-article-3-version_en",
+        doc_type="edpb_guideline",
+        language="en",
+        published_date="2019-11-12",
+    ),
+    SourceDescriptor(
+        doc_id="edpb-guidelines-01-2024-legitimate-interest-draft-en",
+        doc_family_id="edpb-guidelines-01-2024-legitimate-interest-draft",
+        title=(
+            "Public Consultation Draft: Guidelines 1/2024 on processing of personal data "
+            "based on Article 6(1)(f) GDPR"
+        ),
+        source_name="EDPB",
+        source_url="https://www.edpb.europa.eu/our-work-tools/documents/public-consultations/2024/guidelines-12024-processing-personal-data-based_en",
+        doc_type="edpb_guideline",
+        language="en",
+        published_date="2024-10-08",
+    ),
+    SourceDescriptor(
         doc_id="edpb-opinion-28-2024-ai-models-en",
         doc_family_id="edpb-opinion-28-2024-ai-models",
         title=(
@@ -132,6 +192,16 @@ EDPB_SEED_SOURCES: list[SourceDescriptor] = [
         doc_type="edpb_opinion",
         language="en",
         published_date="2024-12-17",
+    ),
+    SourceDescriptor(
+        doc_id="edpb-binding-decision-03-2022-meta-en",
+        doc_family_id="edpb-binding-decision-03-2022-meta",
+        title="Binding Decision 3/2022 on the dispute submitted by the Irish SA on Meta",
+        source_name="EDPB",
+        source_url="https://www.edpb.europa.eu/our-work-tools/our-documents/binding-decision-board-art-65/binding-decision-32022-dispute-submitted_en",
+        doc_type="edpb_binding_decision",
+        language="en",
+        published_date="2022-12-05",
     ),
 ]
 
@@ -313,3 +383,62 @@ def parse_edpb_html(
         main_selectors=_EDPB_MAIN_SELECTORS,
     )
     return build_source_document(desc=desc, raw_text=text, retrieved_at=retrieved_at)
+
+
+def _find_edpb_pdf_url(html: str, base_url: str) -> str | None:
+    soup = BeautifulSoup(html, "lxml")
+    candidates: list[str] = []
+    for tag in soup.find_all("a", href=True):
+        href = str(tag.get("href", "")).strip()
+        if not href or ".pdf" not in href.lower():
+            continue
+        full_url = urljoin(base_url, href)
+        lowered = full_url.lower()
+        if "edpb.europa.eu" not in lowered and not href.startswith("/"):
+            continue
+        if full_url not in candidates:
+            candidates.append(full_url)
+
+    preferred = [url for url in candidates if "at-a-glance" not in url.lower()]
+    if preferred:
+        return preferred[0]
+    return candidates[0] if candidates else None
+
+
+def fetch_edpb_document(
+    desc: SourceDescriptor,
+    client: httpx.Client | None = None,
+    timeout: float = 30.0,
+) -> SourceDocument:
+    """Fetch an EDPB document, preferring the full official PDF when linked."""
+    headers = {"User-Agent": _USER_AGENT}
+
+    def _get(session: httpx.Client) -> SourceDocument:
+        response = session.get(
+            desc.source_url,
+            headers=headers,
+            timeout=timeout,
+            follow_redirects=True,
+        )
+        response.raise_for_status()
+        content_type = response.headers.get("content-type", "").lower()
+        if "application/pdf" in content_type or desc.source_url.lower().endswith(".pdf"):
+            return parse_edpb_pdf(response.content, desc)
+
+        pdf_url = _find_edpb_pdf_url(response.text, str(response.url))
+        if pdf_url:
+            pdf_resp = session.get(
+                pdf_url,
+                headers=headers,
+                timeout=timeout,
+                follow_redirects=True,
+            )
+            if pdf_resp.status_code == 200 and pdf_resp.content[:4] == b"%PDF":
+                return parse_edpb_pdf(pdf_resp.content, desc)
+        return parse_edpb_html(response.text, desc)
+
+    if client is not None:
+        return _get(client)
+
+    with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers) as session:
+        return _get(session)

@@ -7,7 +7,12 @@ import pytest
 
 from docextract_eu.ingest.base import sha256_text
 from docextract_eu.ingest.chunker import chunk_document
-from docextract_eu.ingest.eurlex import EURLEX_SOURCES, fetch_eurlex_document, parse_eurlex_html
+from docextract_eu.ingest.eurlex import (
+    EURLEX_DRAFT_SOURCES,
+    EURLEX_SOURCES,
+    fetch_eurlex_document,
+    parse_eurlex_html,
+)
 from docextract_eu.ingest.overheid import (
     OVERHEID_SOURCES,
     fetch_overheid_document,
@@ -167,6 +172,15 @@ def test_eurlex_sources_have_matching_en_nl_family_pairs() -> None:
         "ai_act": "32024R1689",
         "nis2": "32022L2555",
         "dora": "32022R2554",
+        "dsa": "32022R2065",
+        "dma": "32022R1925",
+        "data_act": "32023R2854",
+        "dga": "32022R0868",
+        "eprivacy_directive": "32002L0058",
+        "led": "32016L0680",
+        "cra": "32024R2847",
+        "eidas2": "32024R1183",
+        "dpd_1995_superseded": "31995L0046",
     }
     by_family: dict[str, set[str]] = {}
     for desc in EURLEX_SOURCES:
@@ -180,6 +194,14 @@ def test_eurlex_sources_have_matching_en_nl_family_pairs() -> None:
         assert languages == {"en", "nl"}, f"Missing EN/NL pair for {family}"
 
     assert len({desc.doc_id for desc in EURLEX_SOURCES}) == len(EURLEX_SOURCES)
+
+    draft_families: dict[str, set[str]] = {}
+    for desc in EURLEX_DRAFT_SOURCES:
+        draft_families.setdefault(desc.doc_family_id, set()).add(desc.language)
+        assert desc.source_name == "eur-lex"
+    assert len(draft_families) == 4
+    for family, languages in draft_families.items():
+        assert languages == {"en", "nl"}, f"Missing EN/NL draft pair for {family}"
 
 
 def test_overheid_sources_include_uavg_and_telecommunicatiewet() -> None:
@@ -301,11 +323,45 @@ def test_fetch_eurlex_document_uses_mock_transport() -> None:
     assert "Article 5" in doc.raw_text
 
 
+def test_fetch_eurlex_handles_cellar_300_multiple_choice() -> None:
+    desc = EURLEX_DRAFT_SOURCES[0]
+    chosen_url = "https://publications.europa.eu/resource/cellar/abc/DOC_1"
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if str(request.url) == desc.source_url:
+            body = (
+                '<html><body><ul>'
+                '<li><a href="https://publications.europa.eu/resource/cellar/abc/DOC_2">DOC_2</a></li>'
+                f'<li><a href="{chosen_url}">DOC_1</a></li>'
+                "</ul></body></html>"
+            )
+            return httpx.Response(300, text=body)
+        return httpx.Response(200, text=EURLEX_EN_FIXTURE)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        doc = fetch_eurlex_document(desc, client=client, timeout=10.0)
+
+    assert seen == [desc.source_url, chosen_url]
+    assert "Article 5" in doc.raw_text
+
+
 def test_fetch_overheid_document_uses_mock_transport_and_raises_on_error() -> None:
     desc = _overheid_by_id("overheid_BWBR0040940_nl")
+    xml_url = "https://repository.officiele-overheidspublicaties.nl/bwb/BWBR0040940/test.xml"
+    sru_body = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<searchRetrieveResponse><records><record><recordData><gzd>"
+        f"<enrichedData><locatie_toestand>{xml_url}</locatie_toestand></enrichedData>"
+        "</gzd></recordData></record></records></searchRetrieveResponse>"
+    )
 
     def ok_handler(request: httpx.Request) -> httpx.Response:
-        assert str(request.url) == desc.source_url
+        url = str(request.url)
+        if "zoekservice.overheid.nl/sru/Search" in url:
+            return httpx.Response(200, text=sru_body)
+        assert url == xml_url
         return httpx.Response(200, text=OVERHEID_XML_FIXTURE)
 
     with httpx.Client(transport=httpx.MockTransport(ok_handler)) as client:

@@ -156,3 +156,27 @@ def test_verify_extraction_passes_with_dutch_document_and_null_recital() -> None
     assert report.quote_scores == [1.0]
     assert report.article_checks == [True]
     assert report.recital_checks == []
+
+
+def test_verify_extraction_enforces_needs_human_review_for_draft_and_ambiguous() -> None:
+    draft_bad = _make_result()
+    draft_bad.document.applicability_status = "draft_or_consultation"
+    draft_bad.fields[0].needs_human_review = False
+    bad_report = verify_extraction(draft_bad, SOURCE_EN)
+    assert bad_report.passed is False
+    assert any("draft_or_consultation" in err for err in bad_report.errors)
+
+    draft_good = draft_bad.model_copy(deep=True)
+    draft_good.fields[0].needs_human_review = True
+    assert verify_extraction(draft_good, SOURCE_EN).passed is True
+
+    ambiguous_bad = _make_result()
+    ambiguous_bad.fields[0].status = "ambiguous"
+    ambiguous_bad.fields[0].needs_human_review = False
+    amb_report = verify_extraction(ambiguous_bad, SOURCE_EN)
+    assert amb_report.passed is False
+    assert any("ambiguous field" in err for err in amb_report.errors)
+
+    ambiguous_good = ambiguous_bad.model_copy(deep=True)
+    ambiguous_good.fields[0].needs_human_review = True
+    assert verify_extraction(ambiguous_good, SOURCE_EN).passed is True

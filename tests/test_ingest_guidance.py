@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+import httpx
 import pymupdf
 
-from docextract_eu.ingest.ap_nl import AP_SEED_SOURCES, parse_ap_html, parse_ap_pdf
+from docextract_eu.ingest.ai_office import AI_OFFICE_SOURCES, fetch_ai_office_document
+from docextract_eu.ingest.ap_nl import (
+    AP_SEED_SOURCES,
+    fetch_ap_document,
+    parse_ap_html,
+    parse_ap_pdf,
+)
 from docextract_eu.ingest.base import SourceDescriptor, sha256_text
 from docextract_eu.ingest.edpb import (
     EDPB_SEED_SOURCES,
     extract_pdf_text,
+    fetch_edpb_document,
     parse_edpb_html,
     parse_edpb_pdf,
 )
+from docextract_eu.ingest.nl_drafts import NL_DRAFT_SOURCES, fetch_nl_draft_document
 
 
 def _build_synthetic_pdf(pages: list[list[str]]) -> bytes:
@@ -286,3 +295,82 @@ def test_seed_sources_cover_expected_types_and_languages() -> None:
     ap_types = {desc.doc_type for desc in AP_SEED_SOURCES}
     assert {"dpa_guidance", "dpa_enforcement_decision"}.issubset(ap_types)
     assert all(desc.language == "nl" for desc in AP_SEED_SOURCES)
+
+
+def test_fetch_edpb_prefers_full_pdf_over_at_a_glance() -> None:
+    desc = _edpb_descriptor()
+    pdf_bytes = _build_synthetic_pdf(
+        [
+            ["Header", "Full guideline clause one.", "1"],
+            ["Header", "Full guideline clause two.", "2"],
+            ["Header", "Full guideline clause three.", "3"],
+        ]
+    )
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested.append(url)
+        if url == desc.source_url:
+            html = (
+                '<html><body><main>'
+                '<a href="/system/files/guideline_at-a-glance_en.pdf">Summary</a>'
+                '<a href="/system/files/guideline_full_en.pdf">Full PDF</a>'
+                "</main></body></html>"
+            )
+            return httpx.Response(200, text=html)
+        assert "guideline_full_en.pdf" in url
+        return httpx.Response(200, content=pdf_bytes, headers={"content-type": "application/pdf"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        doc = fetch_edpb_document(desc, client=client, timeout=10.0)
+
+    assert len(requested) == 2
+    assert "Full guideline clause one." in doc.raw_text
+
+
+def test_fetch_ap_ai_office_and_nl_drafts_mocked() -> None:
+    ap_desc = _ap_descriptor()
+
+    def ap_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=(
+                "<html><body><main><h1>Grondslag</h1>"
+                "<p>Artikel 6 AVG uitleg.</p></main></body></html>"
+            ),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(ap_handler)) as client:
+        ap_doc = fetch_ap_document(ap_desc, client=client, timeout=10.0)
+    assert "Artikel 6 AVG uitleg." in ap_doc.raw_text
+
+    ai_desc = AI_OFFICE_SOURCES[0]
+
+    def ai_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=(
+                "<html><body><main><h1>Prohibited AI</h1>"
+                "<p>Article 5 AI Act guidance.</p></main></body></html>"
+            ),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(ai_handler)) as client:
+        ai_doc = fetch_ai_office_document(ai_desc, client=client, timeout=10.0)
+    assert "Article 5 AI Act guidance." in ai_doc.raw_text
+
+    nl_desc = NL_DRAFT_SOURCES[0]
+
+    def nl_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=(
+                "<html><body><main><h1>Voorstel van wet</h1>"
+                "<p>Wijziging van de UAVG.</p></main></body></html>"
+            ),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(nl_handler)) as client:
+        nl_doc = fetch_nl_draft_document(nl_desc, client=client, timeout=10.0)
+    assert "Wijziging van de UAVG." in nl_doc.raw_text

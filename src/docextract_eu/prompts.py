@@ -7,7 +7,7 @@ import json
 from docextract_eu.schema import DocumentChunk, ExtractionResult
 from docextract_eu.taxonomy import render_taxonomy_prompt
 
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2"
 
 
 def build_system_prompt() -> str:
@@ -30,8 +30,17 @@ def build_system_prompt() -> str:
         "5. Set document.effective_date to ISO YYYY-MM-DD only when explicitly stated in the "
         "source text; otherwise set it to null.\n"
         "6. Only use field_name values from the canonical taxonomy below.\n"
-        "7. If the text contains ambiguities, missing national implementing details, or draft "
-        "provisions, set needs_human_review to true and capture follow-ups in open_questions.\n\n"
+        "7. Choose document.applicability_status accurately from in_force, "
+        "adopted_not_yet_applicable, draft_or_consultation, superseded, guidance_non_binding, "
+        "or unknown. Whenever document.applicability_status is 'draft_or_consultation', you MUST "
+        "set needs_human_review to true on every extracted field and capture draft or "
+        "consultation uncertainties in open_questions. Whenever any field has status "
+        "'ambiguous' or depends on unspecified national implementing rules, you MUST set "
+        "needs_human_review to true on that field and note the follow-up in open_questions.\n"
+        "8. If the source text is purely procedural, a table of contents, or contains no rule "
+        "matching the canonical taxonomy, return an empty fields list (\"fields\": []) and "
+        "summarise the section's role in executive_bullets instead of forcing irrelevant "
+        "fields.\n\n"
         f"Canonical field taxonomy:\n{taxonomy_block}\n\n"
         f"JSON schema:\n{schema_json}"
     )

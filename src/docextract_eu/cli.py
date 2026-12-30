@@ -50,40 +50,109 @@ def version() -> None:
     typer.echo(__version__)
 
 
+def _format_chunk_summary(chunks: list[object]) -> str:
+    from collections import Counter
+
+    by_type = Counter(c.doc_type for c in chunks)  # type: ignore[attr-defined]
+    by_lang = Counter(c.language for c in chunks)  # type: ignore[attr-defined]
+    families = len({c.doc_family_id for c in chunks})  # type: ignore[attr-defined]
+    return (
+        f"families={families} langs={dict(sorted(by_lang.items()))} "
+        f"doc_types={dict(sorted(by_type.items()))}"
+    )
+
+
 @app.command()
 def ingest(
     output_path: Annotated[Path, typer.Argument(help="Output JSONL for DocumentChunk records.")],
-    sources: str = typer.Option("eurlex,overheid", help="Comma-separated sources to fetch."),
+    sources: str = typer.Option(
+        "all",
+        help=(
+            "Comma-separated sources to fetch: all, eurlex, eurlex_drafts, "
+            "overheid, edpb, ap, ai_office, nl_drafts."
+        ),
+    ),
     min_tokens: int = typer.Option(400, help="Minimum target chunk size in approximate tokens."),
     max_tokens: int = typer.Option(5000, help="Maximum target chunk size in approximate tokens."),
+    max_chunks_per_doc: int = typer.Option(
+        40, help="Max chunks per document via positional sampling (0 for uncapped)."
+    ),
+    skip_errors: bool = typer.Option(
+        True, help="Warn and continue if a single document fails to fetch or parse."
+    ),
     limit: int | None = typer.Option(None, help="Optional max number of documents to fetch."),
 ) -> None:
-    """Fetch public EU/NL statutory texts and chunk them into JSONL."""
+    """Fetch public EU/NL regulatory texts and chunk them into JSONL."""
+    from docextract_eu.dataset.splits import cap_chunks_per_document
+    from docextract_eu.ingest.ai_office import AI_OFFICE_SOURCES, fetch_ai_office_document
+    from docextract_eu.ingest.ap_nl import AP_SEED_SOURCES, fetch_ap_document
     from docextract_eu.ingest.base import save_jsonl
     from docextract_eu.ingest.chunker import chunk_document
-    from docextract_eu.ingest.eurlex import EURLEX_SOURCES, fetch_eurlex_document
+    from docextract_eu.ingest.edpb import EDPB_SEED_SOURCES, fetch_edpb_document
+    from docextract_eu.ingest.eurlex import (
+        EURLEX_DRAFT_SOURCES,
+        EURLEX_SOURCES,
+        fetch_eurlex_document,
+    )
+    from docextract_eu.ingest.nl_drafts import NL_DRAFT_SOURCES, fetch_nl_draft_document
     from docextract_eu.ingest.overheid import OVERHEID_SOURCES, fetch_overheid_document
     from docextract_eu.schema import DocumentChunk
 
+    registry = {
+        "eurlex": (EURLEX_SOURCES, fetch_eurlex_document),
+        "eurlex_drafts": (EURLEX_DRAFT_SOURCES, fetch_eurlex_document),
+        "overheid": (OVERHEID_SOURCES, fetch_overheid_document),
+        "edpb": (EDPB_SEED_SOURCES, fetch_edpb_document),
+        "ap": (AP_SEED_SOURCES, fetch_ap_document),
+        "ai_office": (AI_OFFICE_SOURCES, fetch_ai_office_document),
+        "nl_drafts": (NL_DRAFT_SOURCES, fetch_nl_draft_document),
+    }
+
     selected = {part.strip().lower() for part in sources.split(",") if part.strip()}
+    if "all" in selected:
+        ordered_keys = list(registry.keys())
+    else:
+        ordered_keys = [key for key in registry if key in selected]
+
     descriptors = []
-    if "eurlex" in selected:
-        descriptors.extend((desc, fetch_eurlex_document) for desc in EURLEX_SOURCES)
-    if "overheid" in selected:
-        descriptors.extend((desc, fetch_overheid_document) for desc in OVERHEID_SOURCES)
+    for key in ordered_keys:
+        source_list, fetcher = registry[key]
+        descriptors.extend((desc, fetcher) for desc in source_list)
+
     if not descriptors:
-        raise typer.BadParameter("No valid sources selected. Choose from: eurlex, overheid.")
+        valid = ", ".join(["all", *registry.keys()])
+        raise typer.BadParameter(f"No valid sources selected. Choose from: {valid}.")
     if limit is not None:
         descriptors = descriptors[:limit]
 
     all_chunks: list[DocumentChunk] = []
+    ok_docs = 0
+    failed_docs = 0
     for desc, fetcher in descriptors:
-        doc = fetcher(desc)
-        all_chunks.extend(chunk_document(doc, min_tokens=min_tokens, max_tokens=max_tokens))
+        try:
+            doc = fetcher(desc)
+            doc_chunks = chunk_document(doc, min_tokens=min_tokens, max_tokens=max_tokens)
+            all_chunks.extend(doc_chunks)
+            ok_docs += 1
+            typer.echo(
+                f"ok doc={desc.doc_id} lang={desc.language} type={desc.doc_type} "
+                f"chunks={len(doc_chunks)}",
+                err=True,
+            )
+        except Exception as exc:
+            failed_docs += 1
+            if not skip_errors:
+                raise
+            typer.echo(f"warn doc={desc.doc_id} failed: {exc}", err=True)
 
+    capped_chunks = cap_chunks_per_document(all_chunks, max_per_doc=max_chunks_per_doc)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    save_jsonl(all_chunks, output_path)
-    typer.echo(f"documents={len(descriptors)} chunks={len(all_chunks)} output={output_path}")
+    save_jsonl(capped_chunks, output_path)
+    typer.echo(
+        f"documents_ok={ok_docs} documents_failed={failed_docs} "
+        f"chunks_raw={len(all_chunks)} chunks={len(capped_chunks)} "
+        f"{_format_chunk_summary(capped_chunks)} output={output_path}"
+    )
 
 
 @app.command(name="format-sft")
@@ -146,7 +215,10 @@ def split(
     save_jsonl(assignment.benchmark, output_dir / "benchmark.jsonl")
     typer.echo(
         f"train={len(assignment.train)} val={len(assignment.val)} "
-        f"benchmark={len(assignment.benchmark)} leakage_passed={report.passed}"
+        f"benchmark={len(assignment.benchmark)} leakage_passed={report.passed}\n"
+        f"  train: {_format_chunk_summary(assignment.train)}\n"
+        f"  val: {_format_chunk_summary(assignment.val)}\n"
+        f"  benchmark: {_format_chunk_summary(assignment.benchmark)}"
     )
 
 

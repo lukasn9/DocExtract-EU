@@ -204,6 +204,20 @@ def verify_extraction(
                     f"'{field.evidence.recital}' not found in source text"
                 )
 
+        if (
+            result.document.applicability_status == "draft_or_consultation"
+            and not field.needs_human_review
+        ):
+            errors.append(
+                f"fields[{idx}] ({field.field_name}): draft_or_consultation document "
+                "requires needs_human_review=true"
+            )
+        elif field.status == "ambiguous" and not field.needs_human_review:
+            errors.append(
+                f"fields[{idx}] ({field.field_name}): ambiguous field "
+                "requires needs_human_review=true"
+            )
+
     return VerificationReport(
         passed=len(errors) == 0,
         errors=errors,

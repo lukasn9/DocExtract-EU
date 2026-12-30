@@ -89,7 +89,7 @@ def test_effective_date_validation() -> None:
 def test_taxonomy_and_prompts() -> None:
     assert len(FIELD_TAXONOMY) >= 25
     assert "dpia_required_trigger" in render_taxonomy_prompt()
-    assert PROMPT_VERSION == "v1"
+    assert PROMPT_VERSION == "v2"
     system_prompt = build_system_prompt()
     assert "Match the source language" in system_prompt
     chunk = DocumentChunk(

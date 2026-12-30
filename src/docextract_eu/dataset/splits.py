@@ -78,6 +78,43 @@ def _jaccard_similarity(left: set[tuple[str, ...]], right: set[tuple[str, ...]])
     return len(left & right) / union_size
 
 
+def cap_chunks_per_document(
+    chunks: list[DocumentChunk],
+    max_per_doc: int = 40,
+) -> list[DocumentChunk]:
+    """Limit chunks per doc_id using evenly spaced positional sampling.
+
+    Always retains the first and last chunk when downsampling so recitals,
+    core articles, penalties, and annexes remain represented.
+    """
+    if max_per_doc <= 0 or not chunks:
+        return list(chunks)
+
+    by_doc: dict[str, list[DocumentChunk]] = defaultdict(list)
+    doc_order: list[str] = []
+    for chunk in chunks:
+        if chunk.doc_id not in by_doc:
+            doc_order.append(chunk.doc_id)
+        by_doc[chunk.doc_id].append(chunk)
+
+    selected: list[DocumentChunk] = []
+    for doc_id in doc_order:
+        doc_chunks = by_doc[doc_id]
+        count = len(doc_chunks)
+        if count <= max_per_doc:
+            selected.extend(doc_chunks)
+        elif max_per_doc == 1:
+            selected.append(doc_chunks[0])
+        else:
+            indices = [
+                round(step * (count - 1) / (max_per_doc - 1))
+                for step in range(max_per_doc)
+            ]
+            for idx in indices:
+                selected.append(doc_chunks[idx])
+    return selected
+
+
 def assign_splits(
     chunks: list[DocumentChunk],
     train_ratio: float = 0.70,
