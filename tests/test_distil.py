@@ -612,3 +612,105 @@ def test_distil_invalid_concurrency_raises(tmp_path: Path) -> None:
             concurrency=0,
             dry_run=True,
         )
+
+
+def test_cross_model_cache_reuse_and_strict_mode(tmp_path: Path) -> None:
+    chunk_passed = _make_chunk(
+        chunk_id="c_passed",
+        text="Article 35. Processing likely to result in a high risk requires a DPIA.",
+    )
+    chunk_rejected = _make_chunk(
+        chunk_id="c_rejected",
+        text="Article 36. Prior consultation applies where high risk remains.",
+    )
+    cache_path = tmp_path / "cache.jsonl"
+    passed_payload = _valid_payload("likely to result in a high risk")
+    records = [
+        {
+            "model": "deepseek-chat",
+            "prompt_version": PROMPT_VERSION,
+            "chunk_sha256": chunk_passed.sha256,
+            "chunk_id": chunk_passed.chunk_id,
+            "provider": "deepseek",
+            "passed": True,
+            "attempts": 1,
+            "errors": [],
+            "input_tokens": 500,
+            "output_tokens": 100,
+            "cost_usd": 0.001,
+            "result": passed_payload,
+        },
+        {
+            "model": "broken/model:floor",
+            "prompt_version": PROMPT_VERSION,
+            "chunk_sha256": chunk_rejected.sha256,
+            "chunk_id": chunk_rejected.chunk_id,
+            "provider": "openrouter",
+            "passed": False,
+            "attempts": 2,
+            "errors": ["invalid json"],
+            "input_tokens": 500,
+            "output_tokens": 100,
+            "cost_usd": 0.001,
+            "result": None,
+        },
+    ]
+    cache_path.write_text(
+        "\n".join(json.dumps(r) for r in records) + "\n",
+        encoding="utf-8",
+    )
+
+    _, dry_stats = distil_chunks(
+        [chunk_passed, chunk_rejected],
+        provider="openrouter",
+        model="other/model",
+        cache_path=cache_path,
+        dry_run=True,
+    )
+    assert dry_stats.cached == 1
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        body = request.content.decode("utf-8")
+        if "Article 36. Prior consultation" in body:
+            quote, article = "Prior consultation applies", "Article 36"
+        else:
+            quote, article = "likely to result in a high risk", "Article 35"
+        return httpx.Response(
+            200,
+            json=_mock_response(json.dumps(_valid_payload(quote, article=article)), 400, 100),
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        results, stats = distil_chunks(
+            [chunk_passed, chunk_rejected],
+            provider="openrouter",
+            model="other/model",
+            cache_path=cache_path,
+            max_cost_usd=1.0,
+            client=client,
+            api_key="or-test-key",
+        )
+        assert stats.cached == 1
+        assert stats.passed_first_try == 1
+        assert len(calls) == 1
+        assert len(results) == 2
+
+        calls.clear()
+        _, strict_stats = distil_chunks(
+            [chunk_passed],
+            provider="openrouter",
+            model="brand-new/model",
+            cache_path=cache_path,
+            max_cost_usd=1.0,
+            client=client,
+            api_key="or-test-key",
+            cache_any_model=False,
+        )
+        assert strict_stats.cached == 0
+        assert len(calls) == 1
+    finally:
+        client.close()

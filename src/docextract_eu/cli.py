@@ -237,6 +237,11 @@ def distil(
         1, min=1, max=20, help="Concurrent API requests (1 to 20)."
     ),
     limit: int | None = typer.Option(None, help="Optional maximum number of chunks to process."),
+    strict_model_cache: bool = typer.Option(
+        False,
+        "--strict-model-cache",
+        help="Only reuse cached answers from the exact same model ID.",
+    ),
     dry_run: bool = typer.Option(True, help="Estimate cost without making API calls."),
 ) -> None:
     """Distil structured extraction targets with quote verification and a cost cap."""
@@ -268,6 +273,7 @@ def distil(
             max_cost_usd=max_cost_usd,
             request_delay_s=request_delay,
             concurrency=concurrency,
+            cache_any_model=not strict_model_cache,
             on_progress=None if dry_run else _report_progress,
             dry_run=dry_run,
         )

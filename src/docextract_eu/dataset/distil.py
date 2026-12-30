@@ -287,6 +287,25 @@ def _build_retry_messages(
     ]
 
 
+def _lookup_cache(
+    cache: dict[CacheKey, dict[str, Any]],
+    passed_by_chunk: dict[tuple[str, str], dict[str, Any]],
+    model: str,
+    prompt_version: str,
+    chunk_sha256: str,
+    *,
+    cache_any_model: bool,
+) -> dict[str, Any] | None:
+    exact = cache.get(_cache_key(model, prompt_version, chunk_sha256))
+    if exact is not None and (not cache_any_model or exact.get("passed")):
+        return exact
+    if cache_any_model:
+        any_passed = passed_by_chunk.get((prompt_version, chunk_sha256))
+        if any_passed is not None:
+            return any_passed
+    return exact
+
+
 def distil_chunks(
     chunks: list[DocumentChunk],
     provider: str = "deepseek",
@@ -307,6 +326,7 @@ def distil_chunks(
     base_retry_delay_s: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     concurrency: int = 1,
+    cache_any_model: bool = True,
     on_progress: Callable[[int, int, DistilStats], None] | None = None,
 ) -> tuple[list[tuple[DocumentChunk, ExtractionResult]], DistilStats]:
     """Distil structured extractions from a teacher API with caching and a hard cost cap."""
@@ -318,14 +338,25 @@ def distil_chunks(
     resolved_cache_path = Path(cache_path)
     input_price, output_price = _resolve_pricing(resolved_model, pricing)
     cache = _load_cache(resolved_cache_path)
+    passed_by_chunk: dict[tuple[str, str], dict[str, Any]] = {}
+    for (_, pv, sha), record in cache.items():
+        if record.get("passed") and record.get("result") is not None:
+            passed_by_chunk[(pv, sha)] = record
 
     stats = DistilStats(total=len(chunks))
 
     if dry_run:
         uncached: list[DocumentChunk] = []
         for chunk in chunks:
-            key = _cache_key(resolved_model, PROMPT_VERSION, chunk.sha256)
-            if key in cache:
+            cached_record = _lookup_cache(
+                cache,
+                passed_by_chunk,
+                resolved_model,
+                PROMPT_VERSION,
+                chunk.sha256,
+                cache_any_model=cache_any_model,
+            )
+            if cached_record is not None:
                 stats.cached += 1
             else:
                 uncached.append(chunk)
@@ -369,7 +400,14 @@ def distil_chunks(
 
         key = _cache_key(resolved_model, PROMPT_VERSION, chunk.sha256)
         with lock:
-            cached_record = cache.get(key)
+            cached_record = _lookup_cache(
+                cache,
+                passed_by_chunk,
+                resolved_model,
+                PROMPT_VERSION,
+                chunk.sha256,
+                cache_any_model=cache_any_model,
+            )
             if cached_record is not None:
                 stats.cached += 1
                 completed_count += 1
@@ -507,6 +545,8 @@ def distil_chunks(
                 stats.rejected += 1
             _append_cache(resolved_cache_path, record)
             cache[key] = record
+            if accepted is not None:
+                passed_by_chunk[(PROMPT_VERSION, chunk.sha256)] = record
             completed_count += 1
             _notify_progress()
 
