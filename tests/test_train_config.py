@@ -201,3 +201,24 @@ def test_build_sft_config_kwargs_maps_warmup_ratio_to_warmup_steps() -> None:
     assert kwargs["eval_strategy"] == cfg.eval_strategy
     assert completion_only is True
     assert "learning_rate" not in kwargs
+
+
+@pytest.mark.parametrize("filename", STUDENT_CONFIGS)
+def test_student_configs_enable_sdpa_and_group_by_length(filename: str) -> None:
+    from docextract_eu.train.sft import _build_sft_config_kwargs
+
+    class DummySFTConfigWithPerf:
+        def __init__(
+            self,
+            output_dir: str,
+            group_by_length: bool = False,
+            gradient_checkpointing_kwargs: dict[str, bool] | None = None,
+        ) -> None:
+            self.output_dir = output_dir
+
+    cfg = load_train_config(CONFIG_DIR / filename)
+    assert cfg.attn_implementation == "sdpa"
+    assert cfg.group_by_length is True
+    kwargs, _ = _build_sft_config_kwargs(cfg, DummySFTConfigWithPerf)
+    assert kwargs["group_by_length"] is True
+    assert kwargs["gradient_checkpointing_kwargs"] == {"use_reentrant": False}

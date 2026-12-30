@@ -70,6 +70,8 @@ class TrainConfig(BaseModel):
     seed: int = 42
     completion_only_loss: bool = True
     packing: bool = False
+    group_by_length: bool = True
+    attn_implementation: str = "sdpa"
     report_to: str = "none"
     chat_template_kwargs: dict[str, Any] = Field(default_factory=dict)
 
@@ -190,8 +192,11 @@ def _build_sft_config_kwargs(
         "fp16": cfg.fp16,
         "seed": cfg.seed,
         "packing": cfg.packing,
+        "group_by_length": cfg.group_by_length,
         "report_to": cfg.report_to,
     }
+    if cfg.gradient_checkpointing and "gradient_checkpointing_kwargs" in params:
+        kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
     if "warmup_ratio" in params or has_var_kw:
         kwargs["warmup_ratio"] = cfg.warmup_ratio
     elif "warmup_steps" in params:
@@ -329,8 +334,10 @@ def run_sft(cfg: TrainConfig, dry_run: bool = False) -> dict[str, object]:
 
     model_kwargs: dict[str, Any] = {
         "torch_dtype": model_dtype,
-        "device_map": "auto",
+        "device_map": {"": 0} if torch.cuda.is_available() else "auto",
     }
+    if cfg.attn_implementation:
+        model_kwargs["attn_implementation"] = cfg.attn_implementation
     if quantization_config is not None:
         model_kwargs["quantization_config"] = quantization_config
 
@@ -338,6 +345,9 @@ def run_sft(cfg: TrainConfig, dry_run: bool = False) -> dict[str, object]:
     model_loader = _select_model_loader(cfg, auto_config, transformers)
     model = model_loader.from_pretrained(cfg.model_name, **model_kwargs)
     model.config.use_cache = False
+    for param_name, param in model.named_parameters():
+        if "vision" in param_name or "multi_modal_projector" in param_name:
+            param.requires_grad = False
 
     raw_datasets = load_dataset(
         "json",
