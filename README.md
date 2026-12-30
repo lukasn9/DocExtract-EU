@@ -1,6 +1,6 @@
 # DocExtract-EU
 
-Tools, benchmark utilities, and fine-tuning configs for a 2x2 family of small open-weight LLMs trained to extract structured fields and concise summaries from English and Dutch EU regulatory documents (GDPR, AI Act, EDPB guidelines, Autoriteit Persoonsgegevens guidance, and Dutch statutes).
+Tools, benchmark utilities, and fine-tuning configs for a family of small open-weight LLMs trained to extract structured fields and concise summaries from English and Dutch EU regulatory documents (GDPR, AI Act, EDPB guidelines, etc.).
 
 ## Student Models
 
@@ -9,9 +9,9 @@ Tools, benchmark utilities, and fine-tuning configs for a 2x2 family of small op
 | Ministral-3 | `mistralai/Ministral-3-3B-Instruct-2512-BF16` | `mistralai/Ministral-3-8B-Instruct-2512-BF16` | Apache 2.0 |
 | Qwen3 | `Qwen/Qwen3-4B` | `Qwen/Qwen3-8B` | Apache 2.0 |
 
-For Dutch inputs (`language: "nl"`), `value`, `executive_bullets`, and `open_questions` are written in Dutch. Verbatim `quote` spans stay in the source language, and `field_name` keys and enums stay in canonical English.
+For Dutch inputs (`language: "nl"`), `value`, `executive_bullets`, and `open_questions` are written in Dutch. Verbatim `quote` spans stay in the source language, and `field_name` keys and enums stay in English.
 
-## Output Schema
+## Output Structure
 
 ```json
 {
@@ -56,7 +56,7 @@ python3.11 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 ```
 
-Optional extras:
+Optional:
 - `[train]`: `torch`, `transformers`, `peft`, `trl`, `datasets`, `accelerate`, `bitsandbytes`
 - `[eval]`: `openai`, `anthropic`, `google-genai`, `scikit-learn`, `scipy`, `matplotlib`, `pandas`
 
