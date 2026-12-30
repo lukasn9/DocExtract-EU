@@ -63,8 +63,10 @@ Optional:
 ## Workflow Commands
 
 ```bash
-docextract split chunks.jsonl data/splits/ --seed 42
-docextract distil data/splits/train.jsonl data/distil.jsonl data/cache.jsonl --dry-run
+docextract ingest data/interim/chunks.jsonl
+docextract split data/interim/chunks.jsonl data/splits/ --seed 42
+docextract distil data/splits/train.jsonl data/interim/distil_train.jsonl data/cache.jsonl --dry-run
+docextract format-sft data/interim/distil_train.jsonl data/processed/sft --split-name train
 docextract benchmark summary benchmark/items.jsonl
 docextract benchmark review benchmark/items.jsonl --reviewer "your-name"
 docextract train configs/train/ministral3_3b.yaml --dry-run
@@ -77,7 +79,7 @@ Configs live under `configs/train/`:
 - `ministral3_3b.yaml`, `ministral3_8b.yaml`, `qwen3_4b.yaml`, `qwen3_8b.yaml`: BF16 LoRA for Colab A100/L4/G4.
 - `qlora_t4.yaml`: 4-bit NF4 QLoRA profile for Colab T4, Kaggle GPUs, or 16GB local GPUs.
 
-For Colab or Kaggle runs, use `notebooks/train_colab_kaggle.ipynb`.
+For Colab or Kaggle runs, use `notebooks/training.ipynb`.
 
 Evaluation baselines (base vs LoRA, `guided_json` ablation, larger open-weight models, and small commercial APIs) are defined in `configs/eval/baselines.yaml`.
 
