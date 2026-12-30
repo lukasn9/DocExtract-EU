@@ -55,11 +55,24 @@ NL_DRAFT_SOURCES: list[SourceDescriptor] = [
         published_date="2022-11-30",
     ),
     SourceDescriptor(
-        doc_id="nl-draft-kst-36570-2",
+        doc_id="nl-draft-kst-36764-2",
         doc_family_id="nl-cyberbeveiligingswet-draft",
-        title="Concept / Voorstel van wet: Kamerstuk 36570-2",
+        title="Concept / Voorstel van wet: Cyberbeveiligingswet (Kamerstuk 36764-2)",
         source_name="officielebekendmakingen.nl",
-        source_url="https://zoek.officielebekendmakingen.nl/kst-36570-2.xml",
+        source_url="https://zoek.officielebekendmakingen.nl/kst-36764-2.xml",
+        doc_type="national_statute",
+        language="nl",
+        published_date=None,
+    ),
+    SourceDescriptor(
+        doc_id="nl-draft-kst-36531-2",
+        doc_family_id="nl-uitvoeringswet-dsa-draft",
+        title=(
+            "Concept / Voorstel van wet: Uitvoeringswet digitaledienstenverordening "
+            "(Kamerstuk 36531-2)"
+        ),
+        source_name="officielebekendmakingen.nl",
+        source_url="https://zoek.officielebekendmakingen.nl/kst-36531-2.xml",
         doc_type="national_statute",
         language="nl",
         published_date=None,
