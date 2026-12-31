@@ -7,7 +7,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from docextract_eu.dataset.verify import quote_match_score
 from docextract_eu.eval.runners import PredictionRecord
@@ -51,6 +51,9 @@ class EvaluationMetrics(BaseModel):
     recital_f1: float
     by_language: dict[str, dict[str, float]]
     by_doc_type: dict[str, dict[str, float]]
+    by_difficulty: dict[str, dict[str, float]] = Field(default_factory=dict)
+    by_length_bucket: dict[str, dict[str, float]] = Field(default_factory=dict)
+    abstention_accuracy: float = 0.0
     mean_latency_s: float
     mean_output_tokens: float
     cost_per_1k_usd: float
@@ -62,6 +65,10 @@ class _ItemEvaluation:
 
     language: str
     doc_type: str
+    difficulty: str
+    length_bucket: str
+    is_negative_case: bool
+    abstained_correctly: bool
     parsed: bool
     schema_valid: bool
     metadata_correct: dict[str, bool] = field(default_factory=dict)
@@ -148,6 +155,12 @@ def _evaluate_item(
     ev = _ItemEvaluation(
         language=item.chunk.language,
         doc_type=item.chunk.doc_type,
+        difficulty=item.difficulty,
+        length_bucket=item.length_bucket,
+        is_negative_case=item.is_negative_case,
+        abstained_correctly=(
+            item.is_negative_case and result is not None and len(result.fields) == 0
+        ),
         parsed=parsed,
         schema_valid=result is not None,
         metadata_correct={name: False for name in _METADATA_FIELDS},
@@ -325,9 +338,20 @@ def score_predictions(
 
     by_lang_groups: dict[str, list[_ItemEvaluation]] = defaultdict(list)
     by_doc_groups: dict[str, list[_ItemEvaluation]] = defaultdict(list)
+    by_diff_groups: dict[str, list[_ItemEvaluation]] = defaultdict(list)
+    by_len_groups: dict[str, list[_ItemEvaluation]] = defaultdict(list)
     for ev in evaluations:
         by_lang_groups[ev.language].append(ev)
         by_doc_groups[ev.doc_type].append(ev)
+        by_diff_groups[ev.difficulty].append(ev)
+        by_len_groups[ev.length_bucket].append(ev)
+
+    negative_evals = [ev for ev in evaluations if ev.is_negative_case]
+    abstention_accuracy = (
+        sum(ev.abstained_correctly for ev in negative_evals) / len(negative_evals)
+        if negative_evals
+        else 0.0
+    )
 
     return EvaluationMetrics(
         model_name=model_name,
@@ -352,6 +376,15 @@ def score_predictions(
             doc_type: _aggregate_group(by_doc_groups[doc_type])
             for doc_type in sorted(by_doc_groups)
         },
+        by_difficulty={
+            diff: _aggregate_group(by_diff_groups[diff])
+            for diff in sorted(by_diff_groups)
+        },
+        by_length_bucket={
+            bucket: _aggregate_group(by_len_groups[bucket])
+            for bucket in sorted(by_len_groups)
+        },
+        abstention_accuracy=abstention_accuracy,
         mean_latency_s=overall["mean_latency_s"],
         mean_output_tokens=overall["mean_output_tokens"],
         cost_per_1k_usd=overall["cost_per_1k_usd"],

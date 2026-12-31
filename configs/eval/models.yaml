@@ -1,0 +1,29 @@
+# User-editable evaluation model list for DocExtract-EU.
+# Add entries with at least `provider` and `model_id`.
+#
+# Supported shorthand providers:
+#   openrouter    -> https://openrouter.ai/api/v1 (OPENROUTER_API_KEY)
+#   anthropic     -> Anthropic Messages API (ANTHROPIC_API_KEY)
+#   openai        -> https://api.openai.com/v1 (OPENAI_API_KEY)
+#   gemini        -> Google Gemini REST API (GEMINI_API_KEY)
+#   deepseek      -> https://api.deepseek.com/v1 (DEEPSEEK_API_KEY)
+#   local_server  -> http://localhost:1234/v1 (no key; LM Studio / llama-server)
+#   local_hf      -> Local Hugging Face checkpoint (requires GPU runtime)
+#
+# Optional overrides per entry:
+#   name, base_url, api_key_env, temperature, max_tokens,
+#   guided_json, enable_thinking, lora_path, input_cost_per_1m, output_cost_per_1m
+#
+# Example:
+# models:
+#   - provider: openrouter
+#     model_id: anthropic/claude-sonnet-4
+#   - provider: anthropic
+#     model_id: claude-3-5-haiku-latest
+#   - provider: deepseek
+#     model_id: deepseek-chat
+#   - provider: local_server
+#     model_id: DocExtract-EU-M_8B_Q4_K_M
+#     base_url: http://localhost:1234/v1
+
+models: []

@@ -1,17 +1,21 @@
-"""Multi-provider evaluation runners with disk caching for DocExtract-EU."""
+"""Multi-provider evaluation runners with retries, concurrency, and disk caching."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Literal
 
 import httpx
+import yaml
 from pydantic import BaseModel
 
 from docextract_eu.prompts import (
@@ -27,8 +31,50 @@ DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 ANTHROPIC_API_VERSION = "2023-06-01"
 DEFAULT_TIMEOUT_S = 120.0
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_RETRY_BACKOFF_S = 1.0
+_TRANSIENT_STATUS_CODES = frozenset({429, 502, 503, 504, 529})
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 Provider = Literal["openai_compat", "anthropic", "gemini", "local_hf"]
+
+PROVIDER_PRESETS: dict[str, dict[str, str | None]] = {
+    "openrouter": {
+        "provider": "openai_compat",
+        "base_url": "https://openrouter.ai/api/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+    },
+    "openai": {
+        "provider": "openai_compat",
+        "base_url": DEFAULT_OPENAI_BASE_URL,
+        "api_key_env": "OPENAI_API_KEY",
+    },
+    "deepseek": {
+        "provider": "openai_compat",
+        "base_url": "https://api.deepseek.com/v1",
+        "api_key_env": "DEEPSEEK_API_KEY",
+    },
+    "local_server": {
+        "provider": "openai_compat",
+        "base_url": "http://localhost:1234/v1",
+        "api_key_env": None,
+    },
+    "anthropic": {
+        "provider": "anthropic",
+        "base_url": None,
+        "api_key_env": "ANTHROPIC_API_KEY",
+    },
+    "gemini": {
+        "provider": "gemini",
+        "base_url": None,
+        "api_key_env": "GEMINI_API_KEY",
+    },
+    "local_hf": {
+        "provider": "local_hf",
+        "base_url": None,
+        "api_key_env": None,
+    },
+}
 
 
 class PredictionRecord(BaseModel):
@@ -59,6 +105,45 @@ class ModelSpec(BaseModel):
     lora_path: str | None = None
     input_cost_per_1m: float = 0.0
     output_cost_per_1m: float = 0.0
+
+
+def _slugify_name(model_id: str) -> str:
+    cleaned = _SLUG_RE.sub("-", model_id.strip().lower()).strip("-")
+    return cleaned or "model"
+
+
+def load_model_specs(path: Path, default_max_tokens: int = 2048) -> list[ModelSpec]:
+    """Load ModelSpec entries from YAML, expanding shorthand provider names."""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    entries = raw.get("models") if isinstance(raw, dict) else raw
+    if not entries:
+        return []
+    if not isinstance(entries, list):
+        raise ValueError(f"Expected 'models' to be a list in {path}.")
+
+    specs: list[ModelSpec] = []
+    for raw_entry in entries:
+        if not isinstance(raw_entry, dict):
+            raise ValueError(f"Each model entry in {path} must be a mapping.")
+        entry = dict(raw_entry)
+        provider_key = str(entry.get("provider", "")).strip()
+        model_id = str(entry.get("model_id", "")).strip()
+        if not model_id:
+            raise ValueError(f"Model entry in {path} is missing 'model_id'.")
+
+        preset = PROVIDER_PRESETS.get(provider_key)
+        if preset is not None:
+            entry["provider"] = preset["provider"]
+            if "base_url" not in entry:
+                entry["base_url"] = preset["base_url"]
+            if "api_key_env" not in entry:
+                entry["api_key_env"] = preset["api_key_env"]
+
+        if not entry.get("name"):
+            entry["name"] = _slugify_name(model_id)
+        entry.setdefault("max_tokens", default_max_tokens)
+        specs.append(ModelSpec.model_validate(entry))
+    return specs
 
 
 def cache_key(
@@ -139,6 +224,39 @@ def _client_context(client: httpx.Client | None) -> nullcontext[httpx.Client] | 
     return httpx.Client(timeout=DEFAULT_TIMEOUT_S)
 
 
+def _post_with_retries(
+    http_client: httpx.Client,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, object],
+    params: dict[str, str] | None = None,
+    allow_temperature_fallback: bool = False,
+) -> httpx.Response:
+    dropped_temperature = False
+    current_payload = dict(payload)
+
+    for attempt in range(DEFAULT_MAX_RETRIES + 1):
+        response = http_client.post(url, headers=headers, params=params, json=current_payload)
+        if (
+            allow_temperature_fallback
+            and not dropped_temperature
+            and response.status_code == 400
+            and "temperature" in current_payload
+            and "temperature" in response.text.lower()
+        ):
+            dropped_temperature = True
+            current_payload = {k: v for k, v in current_payload.items() if k != "temperature"}
+            continue
+        if response.status_code in _TRANSIENT_STATUS_CODES and attempt < DEFAULT_MAX_RETRIES:
+            time.sleep(DEFAULT_RETRY_BACKOFF_S * (2**attempt))
+            continue
+        response.raise_for_status()
+        return response
+
+    response.raise_for_status()
+    return response
+
+
 def run_openai_compat(
     item: BenchmarkItem,
     spec: ModelSpec,
@@ -172,8 +290,13 @@ def run_openai_compat(
     start = time.perf_counter()
     try:
         with _client_context(client) as http_client:
-            response = http_client.post(url, headers=headers, json=payload)
-            response.raise_for_status()
+            response = _post_with_retries(
+                http_client,
+                url,
+                headers=headers,
+                payload=payload,
+                allow_temperature_fallback=True,
+            )
             data = response.json()
         raw_output = data["choices"][0]["message"]["content"] or ""
         usage = data.get("usage") or {}
@@ -221,8 +344,13 @@ def run_anthropic(
     start = time.perf_counter()
     try:
         with _client_context(client) as http_client:
-            response = http_client.post(url, headers=headers, json=payload)
-            response.raise_for_status()
+            response = _post_with_retries(
+                http_client,
+                url,
+                headers=headers,
+                payload=payload,
+                allow_temperature_fallback=True,
+            )
             data = response.json()
         blocks = data.get("content") or []
         raw_output = "".join(
@@ -277,8 +405,14 @@ def run_gemini(
     start = time.perf_counter()
     try:
         with _client_context(client) as http_client:
-            response = http_client.post(url, headers=headers, params=params, json=payload)
-            response.raise_for_status()
+            response = _post_with_retries(
+                http_client,
+                url,
+                headers=headers,
+                params=params,
+                payload=payload,
+                allow_temperature_fallback=False,
+            )
             data = response.json()
         parts = data["candidates"][0]["content"].get("parts") or []
         raw_output = "".join(part.get("text", "") for part in parts if "text" in part)
@@ -347,8 +481,10 @@ def run_benchmark(
     cache_path: Path | str | None = None,
     client: httpx.Client | None = None,
     api_key: str | None = None,
+    concurrency: int = 1,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> list[PredictionRecord]:
-    """Run a benchmark across items, dispatching by provider with optional disk caching."""
+    """Run a benchmark across items with optional disk caching and bounded concurrency."""
     if spec.provider == "local_hf":
         raise NotImplementedError(
             "local_hf inference requires a local GPU runtime; use build_local_hf_kwargs."
@@ -360,18 +496,70 @@ def run_benchmark(
 
     resolved_cache_path = Path(cache_path) if cache_path is not None else None
     cached = load_cache(resolved_cache_path) if resolved_cache_path is not None else {}
+    total = len(items)
+    results: list[PredictionRecord | None] = [None] * total
+    pending: list[tuple[int, str, BenchmarkItem]] = []
+    done = 0
 
-    results: list[PredictionRecord] = []
-    with _client_context(client) as http_client:
-        for item in items:
-            key = cache_key(spec, item, PROMPT_VERSION)
-            if key in cached:
-                results.append(cached[key])
-                continue
-            record = runner(item, spec, client=http_client, api_key=api_key)
-            results.append(record)
-            if record.error is None:
-                cached[key] = record
-                if resolved_cache_path is not None:
-                    append_cache(resolved_cache_path, key, record)
-    return results
+    for idx, item in enumerate(items):
+        key = cache_key(spec, item, PROMPT_VERSION)
+        if key in cached:
+            results[idx] = cached[key]
+            done += 1
+            if on_progress is not None:
+                on_progress(done, total)
+        else:
+            pending.append((idx, key, item))
+
+    if not pending:
+        return [record for record in results if record is not None]
+
+    stop_event = threading.Event()
+    if concurrency <= 1:
+        with _client_context(client) as http_client:
+            for idx, key, item in pending:
+                if stop_event.is_set():
+                    break
+                record = runner(item, spec, client=http_client, api_key=api_key)
+                results[idx] = record
+                if record.error is None:
+                    cached[key] = record
+                    if resolved_cache_path is not None:
+                        append_cache(resolved_cache_path, key, record)
+                done += 1
+                if on_progress is not None:
+                    on_progress(done, total)
+        return [record for record in results if record is not None]
+
+    executor = ThreadPoolExecutor(max_workers=concurrency)
+    pending_futures: dict[Future[PredictionRecord], tuple[int, str]] = {}
+    try:
+        with _client_context(client) as http_client:
+            for idx, key, item in pending:
+                future = executor.submit(
+                    runner, item, spec, client=http_client, api_key=api_key
+                )
+                pending_futures[future] = (idx, key)
+
+            remaining = set(pending_futures.keys())
+            while remaining:
+                completed, remaining = wait(remaining, timeout=0.5, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    idx, key = pending_futures[future]
+                    record = future.result()
+                    results[idx] = record
+                    if record.error is None:
+                        cached[key] = record
+                        if resolved_cache_path is not None:
+                            append_cache(resolved_cache_path, key, record)
+                    done += 1
+                    if on_progress is not None:
+                        on_progress(done, total)
+    except KeyboardInterrupt:
+        stop_event.set()
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
+
+    return [record for record in results if record is not None]

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from docextract_eu.eval.metrics import EvaluationMetrics
 
 __all__ = [
     "generate_report_bundle",
+    "render_breakdown_markdown",
     "render_latex_table",
     "render_markdown_leaderboard",
 ]
@@ -186,6 +187,32 @@ def _plot_grounding_vs_f1(
     plt.close(fig)
 
 
+def render_breakdown_markdown(
+    results: list[EvaluationMetrics],
+    dimension: Literal["difficulty", "length_bucket"],
+) -> str:
+    """Render a Markdown table showing Field F1 broken down by difficulty or length bucket."""
+    attr = "by_difficulty" if dimension == "difficulty" else "by_length_bucket"
+    keys = sorted({key for item in results for key in getattr(item, attr)})
+    if not keys:
+        return ""
+    header = "| Model | " + " | ".join(keys) + " |"
+    separator = "| --- | " + " | ".join("---:" for _ in keys) + " |"
+    lines = [header, separator]
+    for item in _sort_results(results):
+        groups = getattr(item, attr)
+        cells = [
+            (
+                f"{float(groups[key]['field_f1']):.3f}"
+                if key in groups and "field_f1" in groups[key]
+                else "-"
+            )
+            for key in keys
+        ]
+        lines.append(f"| {item.model_name} | " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
 def generate_report_bundle(
     results: list[EvaluationMetrics],
     output_dir: Path,
@@ -206,6 +233,18 @@ def generate_report_bundle(
         "leaderboard_md": leaderboard_path,
         "results_table_tex": latex_path,
     }
+
+    diff_md = render_breakdown_markdown(sorted_results, "difficulty")
+    if diff_md:
+        diff_path = target_dir / "difficulty_breakdown.md"
+        diff_path.write_text(diff_md, encoding="utf-8")
+        artefacts["difficulty_breakdown_md"] = diff_path
+
+    len_md = render_breakdown_markdown(sorted_results, "length_bucket")
+    if len_md:
+        len_path = target_dir / "length_breakdown.md"
+        len_path.write_text(len_md, encoding="utf-8")
+        artefacts["length_breakdown_md"] = len_path
 
     if make_plots and sorted_results:
         plt = _import_pyplot()

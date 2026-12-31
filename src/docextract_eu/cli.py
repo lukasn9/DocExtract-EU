@@ -401,6 +401,162 @@ def export_gguf(
     typer.echo(json.dumps(summary, indent=2, ensure_ascii=False))
 
 
+@app.command(name="eval")
+def evaluate(
+    benchmark_path: Annotated[
+        Path, typer.Argument(help="Path to BenchmarkItem JSONL file (public or private).")
+    ],
+    config: Annotated[
+        Path, typer.Option("--config", "-c", help="YAML file listing provider/model_id entries.")
+    ] = Path("configs/eval/models.yaml"),
+    output_dir: Annotated[
+        Path, typer.Option("--output-dir", "-o", help="Directory for EvaluationMetrics JSON files.")
+    ] = Path("runs/eval/metrics"),
+    cache_dir: Annotated[
+        Path, typer.Option("--cache-dir", help="Directory for per-model prediction cache JSONLs.")
+    ] = Path("runs/eval/cache"),
+    models: str | None = typer.Option(
+        None, help="Optional comma-separated model names to run from config."
+    ),
+    concurrency: int = typer.Option(4, min=1, max=20, help="Concurrent API requests per model."),
+    dry_run: bool = typer.Option(
+        False, help="Estimate input tokens and cost per model without making API calls."
+    ),
+) -> None:
+    """Evaluate configured models against a frozen DocExtract-EU benchmark."""
+    from docextract_eu.benchmark.manifest import load_benchmark_items
+    from docextract_eu.eval.metrics import score_predictions
+    from docextract_eu.eval.runners import load_model_specs, run_benchmark
+
+    items = load_benchmark_items(benchmark_path)
+    specs = load_model_specs(config)
+    if models:
+        selected = {part.strip() for part in models.split(",") if part.strip()}
+        specs = [spec for spec in specs if spec.name in selected]
+
+    if not specs:
+        typer.echo(f"No models configured or matched in {config}.")
+        return
+
+    if dry_run:
+        total_input_tokens = sum(item.chunk.approx_tokens + 600 for item in items)
+        est_output_tokens = len(items) * 550
+        for spec in specs:
+            est_cost = (
+                (total_input_tokens / 1_000_000.0) * spec.input_cost_per_1m
+                + (est_output_tokens / 1_000_000.0) * spec.output_cost_per_1m
+            )
+            typer.echo(
+                f"dry-run model={spec.name} provider={spec.provider} items={len(items)} "
+                f"est_in={total_input_tokens} est_out={est_output_tokens} est_cost=${est_cost:.4f}"
+            )
+        return
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    for spec in specs:
+        cache_file = cache_dir / f"{spec.name}.jsonl"
+        try:
+            preds = run_benchmark(
+                items=items,
+                spec=spec,
+                cache_path=cache_file,
+                concurrency=concurrency,
+                on_progress=lambda done, total, name=spec.name: typer.echo(
+                    f"[{name}] {done}/{total}", err=True
+                ),
+            )
+        except KeyboardInterrupt as exc:
+            typer.echo(
+                f"\nInterrupted during {spec.name}. "
+                f"Completed predictions remain cached in {cache_file}.",
+                err=True,
+            )
+            raise typer.Exit(code=130) from exc
+        metrics = score_predictions(items=items, predictions=preds, model_name=spec.name)
+        metrics_path = output_dir / f"{spec.name}.json"
+        metrics_path.write_text(metrics.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        typer.echo(
+            f"model={spec.name} parse={metrics.json_parse_rate * 100:.1f}% "
+            f"schema={metrics.schema_valid_rate * 100:.1f}% "
+            f"field_f1={metrics.field_f1:.3f} "
+            f"grounding={metrics.quote_grounding_rate * 100:.1f}% "
+            f"output={metrics_path}"
+        )
+
+
+@app.command()
+def judge(
+    benchmark_path: Annotated[
+        Path, typer.Argument(help="Path to BenchmarkItem JSONL file.")
+    ],
+    cache_dir: Annotated[
+        Path, typer.Argument(help="Directory of per-model prediction cache JSONLs.")
+    ],
+    output_dir: Annotated[
+        Path, typer.Argument(help="Directory for judge scores, blind map, and audit sheet.")
+    ],
+    judge_model: str = typer.Option("gemini-2.5-flash", help="Gemini model ID for judging."),
+    audit_fraction: float = typer.Option(0.25, help="Fraction sampled for human audit sheet."),
+    seed: int = typer.Option(42, help="Deterministic seed for blind labels and audit sampling."),
+    dry_run: bool = typer.Option(False, help="Preview pairs to judge without calling Gemini."),
+) -> None:
+    """Run blind Gemini-as-a-judge scoring and export a human audit sheet."""
+    from docextract_eu.benchmark.manifest import load_benchmark_items
+    from docextract_eu.eval.gemini_judge import assign_blind_labels, judge_prediction
+    from docextract_eu.eval.human_audit import sample_audit_sheet
+    from docextract_eu.eval.runners import load_cache
+
+    items = load_benchmark_items(benchmark_path)
+    items_by_id = {item.item_id: item for item in items}
+    cache_files = sorted(cache_dir.glob("*.jsonl"))
+    model_names = [path.stem for path in cache_files]
+    blind_map = assign_blind_labels(model_names, seed=seed)
+
+    pairs: list[tuple[str, str, str, str]] = []
+    for path in cache_files:
+        model_name = path.stem
+        anon_label = blind_map[model_name]
+        records = load_cache(path)
+        for record in records.values():
+            if record.error is None and record.item_id in items_by_id:
+                pairs.append((record.item_id, model_name, anon_label, record.raw_output))
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    blind_map_path = output_dir / "blind_map.json"
+    blind_map_path.write_text(json.dumps(blind_map, indent=2) + "\n", encoding="utf-8")
+
+    if dry_run:
+        typer.echo(
+            f"dry-run judge_model={judge_model} models={len(model_names)} pairs={len(pairs)}"
+        )
+        return
+
+    scores = []
+    for item_id, _model_name, anon_label, raw_output in pairs:
+        score = judge_prediction(
+            item=items_by_id[item_id],
+            pred_json=raw_output,
+            anon_label=anon_label,
+            model_id=judge_model,
+        )
+        scores.append(score)
+
+    scores_path = output_dir / "judge_scores.jsonl"
+    with scores_path.open("w", encoding="utf-8") as handle:
+        for score in scores:
+            handle.write(score.model_dump_json() + "\n")
+
+    audit_sheet = sample_audit_sheet(scores, fraction=audit_fraction, seed=seed)
+    audit_path = output_dir / "human_audit_sheet.jsonl"
+    with audit_path.open("w", encoding="utf-8") as handle:
+        for entry in audit_sheet:
+            handle.write(entry.model_dump_json() + "\n")
+
+    typer.echo(f"judge_scores={scores_path} blind_map={blind_map_path} audit_sheet={audit_path}")
+
+
 @app.command()
 def report(
     metrics_dir: Annotated[Path, typer.Argument(help="Directory of EvaluationMetrics JSON files.")],
