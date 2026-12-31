@@ -6,10 +6,12 @@ import json
 import shutil
 from pathlib import Path
 
+from docextract_eu.benchmark.curate import select_mini_subset
 from docextract_eu.benchmark.manifest import (
     build_manifest,
     build_private_hash_commitment,
     load_benchmark_items,
+    save_benchmark_items,
     save_manifest,
     save_private_hash_commitment,
 )
@@ -107,7 +109,8 @@ def export_kaggle_bundles(
         f"{len(public_items)} manually verified regulatory extraction items "
         "in English and Dutch.\n\n"
         "## Files\n\n"
-        "- `public.jsonl`: Full `BenchmarkItem` records.\n"
+        "- `public_mini10.jsonl`: Stratified 10-item subset for quick checks.\n"
+        "- `public.jsonl`: Full public `BenchmarkItem` records.\n"
         "- `manifest_public.json`: Stratified composition counts and provenance.\n"
         "- `private_hashes.json`: Item IDs and SHA-256 hashes of the held-out private split.\n",
         encoding="utf-8",
@@ -121,6 +124,11 @@ def export_kaggle_bundles(
         "public_metadata": public_meta_path,
         "public_readme": public_readme_path,
     }
+
+    if public_items:
+        mini_path = public_dir / "public_mini10.jsonl"
+        save_benchmark_items(select_mini_subset(public_items, size=10), mini_path)
+        artefacts["public_mini_jsonl"] = mini_path
 
     public_parquet = public_dir / "public.parquet"
     if _write_optional_parquet(public_items, public_parquet):

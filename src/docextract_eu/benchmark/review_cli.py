@@ -387,6 +387,7 @@ def freeze(
         Path | None, typer.Option("--val", help="Optional validation chunks JSONL for check.")
     ] = Path("data/splits_v2/val.jsonl"),
     version: str = typer.Option("v1", help="Benchmark version label."),
+    mini_size: int = typer.Option(10, help="Stratified mini public subset size (0 to skip)."),
     allow_unverified: bool = typer.Option(
         False, help="Allow freezing items without manual reviewer sign-off."
     ),
@@ -410,6 +411,7 @@ def freeze(
         val_chunks=val_chunks,
         version=version,
         require_verified=not allow_unverified,
+        mini_size=mini_size,
     )
     for name, path in written.items():
         typer.echo(f"{name}: {path}")

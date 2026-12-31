@@ -411,6 +411,117 @@ def export_gguf(
     typer.echo(json.dumps(summary, indent=2, ensure_ascii=False))
 
 
+@app.command(name="prompt")
+def export_prompt(
+    benchmark_path: Annotated[
+        Path, typer.Argument(help="Path to BenchmarkItem JSONL file.")
+    ],
+    item: str | None = typer.Option(
+        None, "--item", help="Specific item_id to print or copy."
+    ),
+    output_dir: Annotated[
+        Path | None, typer.Option("--output-dir", "-o", help="Write one prompt file per item.")
+    ] = None,
+    copy: bool = typer.Option(False, "--copy", help="Copy the selected prompt to clipboard."),
+    split_system: bool = typer.Option(
+        False,
+        "--split-system",
+        help="Omit the system prompt from per-item text (saved in system_prompt.txt).",
+    ),
+) -> None:
+    """Export copy-paste prompts for running benchmarks in web chat interfaces."""
+    from docextract_eu.benchmark.manifest import load_benchmark_items
+    from docextract_eu.eval.manual import (
+        copy_text_to_clipboard,
+        export_prompts_to_dir,
+        format_chat_prompt,
+    )
+
+    items = load_benchmark_items(benchmark_path)
+    if not items:
+        typer.echo(f"No benchmark items found in {benchmark_path}.")
+        return
+
+    include_system = not split_system
+    if output_dir is not None:
+        written = export_prompts_to_dir(items, output_dir, include_system=include_system)
+        typer.echo(f"items={len(items)} files={len(written)} output={output_dir}")
+        return
+
+    target = items[0]
+    if item is not None:
+        matches = [entry for entry in items if entry.item_id == item]
+        if not matches:
+            raise typer.BadParameter(f"Item {item!r} not found in {benchmark_path}.")
+        target = matches[0]
+    elif not copy:
+        typer.echo(
+            f"# Showing first item ({target.item_id}). "
+            "Use --item <id> or --output-dir <dir> for others.\n",
+            err=True,
+        )
+
+    prompt_text = format_chat_prompt(target, include_system=include_system)
+    if copy:
+        copy_text_to_clipboard(prompt_text)
+        typer.echo(f"Copied prompt for {target.item_id} ({len(prompt_text)} chars) to clipboard.")
+    else:
+        typer.echo(prompt_text)
+
+
+@app.command(name="import-responses")
+def import_responses(
+    benchmark_path: Annotated[
+        Path, typer.Argument(help="Path to BenchmarkItem JSONL file.")
+    ],
+    responses_path: Annotated[
+        Path,
+        typer.Argument(
+            help="Directory of <item_id>.txt/.json files or JSONL of {item_id, raw_output}."
+        ),
+    ],
+    model_name: Annotated[
+        str, typer.Option("--model-name", "-m", help="Label for this model run.")
+    ],
+    output_dir: Annotated[
+        Path, typer.Option("--output-dir", "-o", help="Directory for EvaluationMetrics JSON.")
+    ] = Path("runs/eval/metrics"),
+    cache_dir: Annotated[
+        Path, typer.Option("--cache-dir", help="Directory for prediction cache JSONL.")
+    ] = Path("runs/eval/cache"),
+) -> None:
+    """Import manually pasted chat replies, cache them, and score against a benchmark."""
+    from docextract_eu.benchmark.manifest import load_benchmark_items
+    from docextract_eu.eval.manual import (
+        load_manual_responses,
+        save_manual_predictions_to_cache,
+    )
+    from docextract_eu.eval.metrics import score_predictions
+
+    items = load_benchmark_items(benchmark_path)
+    records = load_manual_responses(items, responses_path, model_name=model_name)
+    if not records:
+        typer.echo(f"No matching responses found in {responses_path}.")
+        raise typer.Exit(code=1)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_dir / f"{model_name}.jsonl"
+    save_manual_predictions_to_cache(items, records, model_name=model_name, cache_path=cache_file)
+
+    metrics = score_predictions(items=items, predictions=records, model_name=model_name)
+    metrics_path = output_dir / f"{model_name}.json"
+    metrics_path.write_text(metrics.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    typer.echo(
+        f"model={model_name} matched={len(records)}/{len(items)} "
+        f"parse={metrics.json_parse_rate * 100:.1f}% "
+        f"schema={metrics.schema_valid_rate * 100:.1f}% "
+        f"field_f1={metrics.field_f1:.3f} "
+        f"grounding={metrics.quote_grounding_rate * 100:.1f}% "
+        f"output={metrics_path}"
+    )
+
+
 @app.command(name="eval")
 def evaluate(
     benchmark_path: Annotated[

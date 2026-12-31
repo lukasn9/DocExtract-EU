@@ -310,13 +310,93 @@ def _check_disjoint(
         )
 
 
-def _render_public_readme(version: str, public_count: int, private_count: int) -> str:
+def select_mini_subset(
+    items: list[BenchmarkItem],
+    size: int = 10,
+    seed: int = 42,
+) -> list[BenchmarkItem]:
+    """Select a deterministic stratified mini subset balanced across key dimensions."""
+    if size <= 0 or not items:
+        return []
+    if len(items) <= size:
+        return sorted(items, key=lambda item: item.item_id)
+
+    rng = random.Random(seed)
+    pool = sorted(items, key=lambda item: item.item_id)
+    rng.shuffle(pool)
+
+    lang_target = {"en": size // 2, "nl": size - (size // 2)}
+    diff_target = {"easy": max(1, round(size * 0.3)), "medium": max(1, round(size * 0.4))}
+    diff_target["hard"] = max(1, size - diff_target["easy"] - diff_target["medium"])
+    len_target = {"short": max(1, round(size * 0.3)), "medium": max(1, round(size * 0.4))}
+    len_target["long"] = max(1, size - len_target["short"] - len_target["medium"])
+
+    chosen: list[BenchmarkItem] = []
+    chosen_ids: set[str] = set()
+    lang_counts: Counter[str] = Counter()
+    diff_counts: Counter[str] = Counter()
+    len_counts: Counter[str] = Counter()
+    fam_counts: Counter[str] = Counter()
+    has_negative = False
+
+    while len(chosen) < size:
+        remaining = [item for item in pool if item.item_id not in chosen_ids]
+        if not remaining:
+            break
+
+        need_any_neg = not has_negative
+
+        def _score(
+            item: BenchmarkItem,
+            need_any_neg: bool = need_any_neg,
+        ) -> tuple[int, int, int, int, int]:
+            need_neg = 1 if (need_any_neg and item.is_negative_case) else 0
+            lang = item.chunk.language
+            need_lang = 1 if lang_counts[lang] < lang_target.get(lang, 0) else 0
+            diff = item.difficulty
+            need_diff = 1 if diff_counts[diff] < diff_target.get(diff, 0) else 0
+            lb = item.length_bucket
+            need_len = 1 if len_counts[lb] < len_target.get(lb, 0) else 0
+            return (
+                need_neg,
+                need_lang + need_diff + need_len,
+                -fam_counts[item.chunk.doc_family_id],
+                need_lang,
+                need_diff,
+            )
+
+        best = max(remaining, key=_score)
+        chosen.append(best)
+        chosen_ids.add(best.item_id)
+        lang_counts[best.chunk.language] += 1
+        diff_counts[best.difficulty] += 1
+        len_counts[best.length_bucket] += 1
+        fam_counts[best.chunk.doc_family_id] += 1
+        if best.is_negative_case:
+            has_negative = True
+
+    return sorted(chosen, key=lambda item: item.item_id)
+
+
+def _render_public_readme(
+    version: str,
+    public_count: int,
+    private_count: int,
+    mini_size: int = 10,
+) -> str:
+    mini_line = (
+        f"- `public_mini{mini_size}.jsonl`: Stratified {min(mini_size, public_count)}-item subset "
+        "for quick smoke tests.\n"
+        if mini_size > 0 and public_count > 0
+        else ""
+    )
     return (
         f"# DocExtract-EU Benchmark ({version})\n\n"
         "This directory holds the frozen public split of the DocExtract-EU benchmark "
         "for structured information extraction and summarisation of English and Dutch "
         "EU/NL regulatory documents.\n\n"
         "## Splits\n\n"
+        f"{mini_line}"
         f"- `public.jsonl`: {public_count} manually verified items (openly released).\n"
         f"- Private split: {private_count} held-out items stored outside this repository. "
         "Their input SHA-256 hashes are committed in `private_hashes.json`.\n\n"
@@ -337,6 +417,7 @@ def freeze_benchmark(
     val_chunks: list[DocumentChunk] | None = None,
     version: str = "v1",
     require_verified: bool = True,
+    mini_size: int = 10,
 ) -> dict[str, Path]:
     """Validate disjointness and sign-off status, then write frozen benchmark artefacts."""
     if require_verified:
@@ -383,7 +464,7 @@ def freeze_benchmark(
         private_hashes_path,
     )
     public_readme_path.write_text(
-        _render_public_readme(version, len(public_items), len(private_items)),
+        _render_public_readme(version, len(public_items), len(private_items), mini_size=mini_size),
         encoding="utf-8",
     )
 
@@ -393,7 +474,7 @@ def freeze_benchmark(
         private_manifest_path,
     )
 
-    return {
+    written: dict[str, Path] = {
         "public_jsonl": public_jsonl,
         "manifest_public": public_manifest_path,
         "private_hashes": private_hashes_path,
@@ -401,3 +482,16 @@ def freeze_benchmark(
         "private_jsonl": private_jsonl,
         "manifest_private": private_manifest_path,
     }
+
+    if mini_size > 0 and public_items:
+        mini_items = select_mini_subset(public_items, size=mini_size)
+        mini_path = public_dir / f"public_mini{mini_size}.jsonl"
+        save_benchmark_items(mini_items, mini_path)
+        written["public_mini_jsonl"] = mini_path
+
+    full_items = [*public_items, *private_items]
+    full_path = private_dir / f"full_{len(full_items)}.jsonl"
+    save_benchmark_items(full_items, full_path)
+    written["full_jsonl"] = full_path
+
+    return written
