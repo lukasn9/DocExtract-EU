@@ -536,24 +536,38 @@ def evaluate(
     cache_dir: Annotated[
         Path, typer.Option("--cache-dir", help="Directory for per-model prediction cache JSONLs.")
     ] = Path("runs/eval/cache"),
+    report_dir: Annotated[
+        Path | None,
+        typer.Option("--report-dir", help="Directory for generated tables and charts."),
+    ] = None,
     models: str | None = typer.Option(
-        None, help="Optional comma-separated model names to run from config."
+        None, help="Optional comma-separated model names or labels to run from config."
+    ),
+    checkpoints: str = typer.Option(
+        "5,10,25,50,75,100",
+        help="Comma-separated problem counts at which to emit intermediate graphs.",
     ),
     concurrency: int = typer.Option(4, min=1, max=20, help="Concurrent API requests per model."),
+    no_plots: bool = typer.Option(False, help="Skip matplotlib chart generation."),
     dry_run: bool = typer.Option(
         False, help="Estimate input tokens and cost per model without making API calls."
     ),
 ) -> None:
-    """Evaluate configured models against a frozen DocExtract-EU benchmark."""
+    """Evaluate configured models with checkpoint graphs at 5/10/25/50/75/100 items."""
+    from docextract_eu.analysis.report import generate_report_bundle
     from docextract_eu.benchmark.manifest import load_benchmark_items
-    from docextract_eu.eval.metrics import score_predictions
+    from docextract_eu.eval.metrics import EvaluationMetrics, score_predictions
     from docextract_eu.eval.runners import load_model_specs, run_benchmark
 
     items = load_benchmark_items(benchmark_path)
     specs = load_model_specs(config)
     if models:
         selected = {part.strip() for part in models.split(",") if part.strip()}
-        specs = [spec for spec in specs if spec.name in selected]
+        specs = [
+            spec
+            for spec in specs
+            if spec.name in selected or (spec.label and spec.label in selected)
+        ]
 
     if not specs:
         typer.echo(f"No models configured or matched in {config}.")
@@ -568,43 +582,92 @@ def evaluate(
                 + (est_output_tokens / 1_000_000.0) * spec.output_cost_per_1m
             )
             typer.echo(
-                f"dry-run model={spec.name} provider={spec.provider} items={len(items)} "
-                f"est_in={total_input_tokens} est_out={est_output_tokens} est_cost=${est_cost:.4f}"
+                f"dry-run model={spec.display_name} ({spec.name}) provider={spec.provider} "
+                f"items={len(items)} est_in={total_input_tokens} "
+                f"est_out={est_output_tokens} est_cost=${est_cost:.4f}"
             )
         return
 
+    parsed_checkpoints = sorted(
+        {
+            int(part.strip())
+            for part in checkpoints.split(",")
+            if part.strip().isdigit() and 0 < int(part.strip()) <= len(items)
+        }
+    )
+    if items and (not parsed_checkpoints or parsed_checkpoints[-1] != len(items)):
+        parsed_checkpoints.append(len(items))
+
+    resolved_report_dir = report_dir if report_dir is not None else output_dir.parent / "report"
     output_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_history: dict[int, list[EvaluationMetrics]] = {}
 
-    for spec in specs:
-        cache_file = cache_dir / f"{spec.name}.jsonl"
-        try:
-            preds = run_benchmark(
-                items=items,
-                spec=spec,
-                cache_path=cache_file,
-                concurrency=concurrency,
-                on_progress=lambda done, total, name=spec.name: typer.echo(
-                    f"[{name}] {done}/{total}", err=True
-                ),
+    for cp in parsed_checkpoints:
+        sub_items = items[:cp]
+        cp_metrics_dir = output_dir / "checkpoints" / f"at_{cp}" / "metrics"
+        cp_report_dir = output_dir / "checkpoints" / f"at_{cp}" / "report"
+        cp_metrics_dir.mkdir(parents=True, exist_ok=True)
+        wave_metrics: list[EvaluationMetrics] = []
+
+        for spec in specs:
+            cache_file = cache_dir / f"{spec.name}.jsonl"
+            try:
+                preds = run_benchmark(
+                    items=sub_items,
+                    spec=spec,
+                    cache_path=cache_file,
+                    concurrency=concurrency,
+                    on_progress=lambda done, total, name=spec.display_name: typer.echo(
+                        f"[{name}] {done}/{total}", err=True
+                    ),
+                )
+            except KeyboardInterrupt as exc:
+                typer.echo(
+                    f"\nInterrupted during {spec.display_name}. "
+                    f"Completed predictions remain cached in {cache_file}.",
+                    err=True,
+                )
+                raise typer.Exit(code=130) from exc
+
+            metrics = score_predictions(
+                items=sub_items,
+                predictions=preds,
+                model_name=spec.name,
+                label=spec.label,
             )
-        except KeyboardInterrupt as exc:
+            wave_metrics.append(metrics)
+            (cp_metrics_dir / f"{spec.name}.json").write_text(
+                metrics.model_dump_json(indent=2) + "\n", encoding="utf-8"
+            )
+            (output_dir / f"{spec.name}.json").write_text(
+                metrics.model_dump_json(indent=2) + "\n", encoding="utf-8"
+            )
             typer.echo(
-                f"\nInterrupted during {spec.name}. "
-                f"Completed predictions remain cached in {cache_file}.",
-                err=True,
+                f"checkpoint={cp} model={metrics.display_name} "
+                f"parse={metrics.json_parse_rate * 100:.1f}% "
+                f"schema={metrics.schema_valid_rate * 100:.1f}% "
+                f"field_f1={metrics.field_f1:.3f} "
+                f"cost_ok=${metrics.cost_per_successful_task_usd:.5f} "
+                f"mean_s={metrics.mean_latency_s:.2f}"
             )
-            raise typer.Exit(code=130) from exc
-        metrics = score_predictions(items=items, predictions=preds, model_name=spec.name)
-        metrics_path = output_dir / f"{spec.name}.json"
-        metrics_path.write_text(metrics.model_dump_json(indent=2) + "\n", encoding="utf-8")
-        typer.echo(
-            f"model={spec.name} parse={metrics.json_parse_rate * 100:.1f}% "
-            f"schema={metrics.schema_valid_rate * 100:.1f}% "
-            f"field_f1={metrics.field_f1:.3f} "
-            f"grounding={metrics.quote_grounding_rate * 100:.1f}% "
-            f"output={metrics_path}"
+
+        checkpoint_history[cp] = wave_metrics
+        generate_report_bundle(
+            wave_metrics,
+            cp_report_dir,
+            make_plots=not no_plots,
+            extended_plots=True,
+            checkpoint_history=checkpoint_history,
         )
+        generate_report_bundle(
+            wave_metrics,
+            resolved_report_dir,
+            make_plots=not no_plots,
+            extended_plots=True,
+            checkpoint_history=checkpoint_history,
+        )
+        typer.echo(f"checkpoint_report={cp_report_dir} latest_report={resolved_report_dir}")
 
 
 @app.command()
@@ -691,7 +754,9 @@ def report(
     metrics: list[EvaluationMetrics] = []
     for path in sorted(metrics_dir.glob("*.json")):
         metrics.append(EvaluationMetrics.model_validate_json(path.read_text(encoding="utf-8")))
-    written = generate_report_bundle(metrics, output_dir, make_plots=not no_plots)
+    written = generate_report_bundle(
+        metrics, output_dir, make_plots=not no_plots, extended_plots=True
+    )
     for name, path in written.items():
         typer.echo(f"{name}: {path}")
 

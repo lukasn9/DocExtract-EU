@@ -96,6 +96,7 @@ class ModelSpec(BaseModel):
     name: str
     provider: Provider
     model_id: str
+    label: str | None = None
     base_url: str | None = None
     api_key_env: str | None = None
     temperature: float = 0.1
@@ -105,6 +106,11 @@ class ModelSpec(BaseModel):
     lora_path: str | None = None
     input_cost_per_1m: float = 0.0
     output_cost_per_1m: float = 0.0
+
+    @property
+    def display_name(self) -> str:
+        """Return the configured display label, falling back to the model name."""
+        return self.label or self.name
 
 
 def _slugify_name(model_id: str) -> str:

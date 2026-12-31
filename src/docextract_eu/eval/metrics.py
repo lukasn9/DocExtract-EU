@@ -36,10 +36,13 @@ class EvaluationMetrics(BaseModel):
     """Aggregated deterministic evaluation metrics for a single model run."""
 
     model_name: str
+    label: str | None = None
     n_items: int
+    n_successful: int = 0
     json_parse_rate: float
     schema_valid_rate: float
     metadata_accuracy: dict[str, float]
+    mean_metadata_accuracy: float = 0.0
     field_precision: float
     field_recall: float
     field_f1: float
@@ -55,8 +58,17 @@ class EvaluationMetrics(BaseModel):
     by_length_bucket: dict[str, dict[str, float]] = Field(default_factory=dict)
     abstention_accuracy: float = 0.0
     mean_latency_s: float
+    p50_latency_s: float = 0.0
+    p95_latency_s: float = 0.0
     mean_output_tokens: float
+    mean_cost_per_task_usd: float = 0.0
+    cost_per_successful_task_usd: float = 0.0
     cost_per_1k_usd: float
+
+    @property
+    def display_name(self) -> str:
+        """Return the configured display label, falling back to model_name."""
+        return self.label or self.model_name
 
 
 @dataclass
@@ -313,11 +325,25 @@ def _aggregate_group(evaluations: list[_ItemEvaluation]) -> dict[str, float]:
     }
 
 
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (pct / 100.0) * (len(ordered) - 1)
+    low = int(rank)
+    high = min(low + 1, len(ordered) - 1)
+    frac = rank - low
+    return ordered[low] + frac * (ordered[high] - ordered[low])
+
+
 def score_predictions(
     items: list[BenchmarkItem],
     predictions: list[PredictionRecord],
     model_name: str,
     min_quote_score: float = 0.92,
+    label: str | None = None,
 ) -> EvaluationMetrics:
     """Score model predictions against benchmark gold records with stratification."""
     pred_by_id: dict[str, PredictionRecord] = {}
@@ -331,10 +357,22 @@ def score_predictions(
     overall = _aggregate_group(evaluations)
 
     n = len(evaluations)
+    n_successful = sum(1 for ev in evaluations if ev.schema_valid)
     metadata_accuracy = {
         name: (sum(ev.metadata_correct[name] for ev in evaluations) / n if n > 0 else 0.0)
         for name in _METADATA_FIELDS
     }
+    mean_metadata_accuracy = (
+        sum(metadata_accuracy.values()) / len(metadata_accuracy)
+        if metadata_accuracy
+        else 0.0
+    )
+
+    with_pred = [ev for ev in evaluations if ev.has_prediction]
+    latencies = [ev.latency_s for ev in with_pred]
+    total_cost = sum(ev.cost_usd for ev in with_pred)
+    mean_cost_per_task_usd = total_cost / len(with_pred) if with_pred else 0.0
+    cost_per_successful_task_usd = total_cost / n_successful if n_successful > 0 else 0.0
 
     by_lang_groups: dict[str, list[_ItemEvaluation]] = defaultdict(list)
     by_doc_groups: dict[str, list[_ItemEvaluation]] = defaultdict(list)
@@ -355,10 +393,13 @@ def score_predictions(
 
     return EvaluationMetrics(
         model_name=model_name,
+        label=label,
         n_items=n,
+        n_successful=n_successful,
         json_parse_rate=overall["json_parse_rate"],
         schema_valid_rate=overall["schema_valid_rate"],
         metadata_accuracy=metadata_accuracy,
+        mean_metadata_accuracy=mean_metadata_accuracy,
         field_precision=overall["field_precision"],
         field_recall=overall["field_recall"],
         field_f1=overall["field_f1"],
@@ -386,6 +427,10 @@ def score_predictions(
         },
         abstention_accuracy=abstention_accuracy,
         mean_latency_s=overall["mean_latency_s"],
+        p50_latency_s=_percentile(latencies, 50.0),
+        p95_latency_s=_percentile(latencies, 95.0),
         mean_output_tokens=overall["mean_output_tokens"],
+        mean_cost_per_task_usd=mean_cost_per_task_usd,
+        cost_per_successful_task_usd=cost_per_successful_task_usd,
         cost_per_1k_usd=overall["cost_per_1k_usd"],
     )

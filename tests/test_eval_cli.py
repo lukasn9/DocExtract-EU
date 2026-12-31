@@ -8,8 +8,15 @@ from pathlib import Path
 
 import httpx
 import pytest
+from typer.testing import CliRunner
 
-from docextract_eu.analysis.report import render_breakdown_markdown
+from docextract_eu.analysis.report import (
+    generate_report_bundle,
+    render_breakdown_markdown,
+    render_markdown_leaderboard,
+)
+from docextract_eu.benchmark.manifest import save_benchmark_items
+from docextract_eu.cli import app
 from docextract_eu.eval.metrics import score_predictions
 from docextract_eu.eval.runners import (
     ModelSpec,
@@ -69,9 +76,23 @@ def _item(
     )
 
 
-def test_empty_models_yaml_loads_cleanly() -> None:
+def test_populated_models_yaml_loads_with_labels(tmp_path: Path) -> None:
     specs = load_model_specs(Path("configs/eval/models.yaml"))
-    assert specs == []
+    assert len(specs) == 4
+    assert [s.display_name for s in specs] == [
+        "DeepSeek Chat",
+        "Qwen 3 8B",
+        "Claude Haiku 5.5",
+        "GPT-6 Luna",
+    ]
+    assert specs[0].provider == "openai_compat"
+    assert specs[1].base_url == "https://openrouter.ai/api/v1"
+    assert specs[2].provider == "anthropic"
+    assert specs[3].base_url == "https://api.openai.com/v1"
+
+    empty_cfg = tmp_path / "empty.yaml"
+    empty_cfg.write_text("models: []\n", encoding="utf-8")
+    assert load_model_specs(empty_cfg) == []
 
 
 def test_load_model_specs_expands_shorthand_providers(tmp_path: Path) -> None:
@@ -192,3 +213,124 @@ def test_metrics_stratify_by_difficulty_length_and_abstention() -> None:
     md = render_breakdown_markdown([metrics], "difficulty")
     assert "| easy | hard |" in md
     assert "| m |" in md
+
+
+def test_metrics_cost_per_success_latency_and_labels(tmp_path: Path) -> None:
+    item_ok = _item("ok1", difficulty="easy", length_bucket="short")
+    item_bad = _item("bad1", difficulty="hard", length_bucket="long")
+    valid_json = item_ok.gold.model_dump_json()
+
+    preds = [
+        PredictionRecord(
+            item_id="ok1",
+            model_name="m-raw",
+            raw_output=valid_json,
+            latency_s=1.0,
+            input_tokens=100,
+            output_tokens=50,
+            cost_usd=0.02,
+        ),
+        PredictionRecord(
+            item_id="bad1",
+            model_name="m-raw",
+            raw_output="not json",
+            latency_s=5.0,
+            input_tokens=100,
+            output_tokens=50,
+            cost_usd=0.04,
+        ),
+    ]
+    metrics = score_predictions(
+        [item_ok, item_bad],
+        preds,
+        model_name="m-raw",
+        label="My Custom Model",
+    )
+    assert metrics.display_name == "My Custom Model"
+    assert metrics.n_successful == 1
+    assert metrics.mean_cost_per_task_usd == pytest.approx(0.03)
+    assert metrics.cost_per_successful_task_usd == pytest.approx(0.06)
+    assert metrics.p50_latency_s == pytest.approx(3.0)
+    assert metrics.p95_latency_s == pytest.approx(4.8)
+    assert metrics.mean_metadata_accuracy == pytest.approx(0.5)
+    assert "My Custom Model" in render_markdown_leaderboard([metrics])
+
+    report_out = generate_report_bundle(
+        [metrics],
+        tmp_path / "ext_report",
+        make_plots=True,
+        extended_plots=True,
+        checkpoint_history={1: [metrics], 2: [metrics]},
+    )
+    assert report_out["efficiency_md"].is_file()
+    if "accuracy_overview_png" in report_out:
+        for key in (
+            "accuracy_overview_png",
+            "cost_per_task_png",
+            "cost_vs_accuracy_png",
+            "latency_comparison_png",
+            "latency_vs_accuracy_png",
+            "difficulty_and_length_png",
+            "progress_over_checkpoints_png",
+        ):
+            assert report_out[key].is_file()
+
+
+def test_eval_cli_emits_checkpoint_reports(tmp_path: Path, monkeypatch) -> None:
+    items = [
+        _item(
+            f"i-{idx}",
+            difficulty=("easy", "medium", "hard")[idx % 3],
+            length_bucket=("short", "medium", "long")[idx % 3],
+        )
+        for idx in range(6)
+    ]
+    bench_path = tmp_path / "bench.jsonl"
+    save_benchmark_items(items, bench_path)
+
+    cfg_path = tmp_path / "models.yaml"
+    cfg_path.write_text(
+        "models:\n"
+        "  - provider: openai\n"
+        "    model_id: fake-model\n"
+        "    label: Fake Label\n",
+        encoding="utf-8",
+    )
+
+    def fake_run_benchmark(items, spec, cache_path=None, concurrency=1, on_progress=None):
+        return [
+            PredictionRecord(
+                item_id=item.item_id,
+                model_name=spec.name,
+                raw_output=item.gold.model_dump_json(),
+                latency_s=0.5,
+                input_tokens=100,
+                output_tokens=50,
+                cost_usd=0.01,
+            )
+            for item in items
+        ]
+
+    monkeypatch.setattr("docextract_eu.eval.runners.run_benchmark", fake_run_benchmark)
+    metrics_dir = tmp_path / "metrics"
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "eval",
+            str(bench_path),
+            "--config",
+            str(cfg_path),
+            "--output-dir",
+            str(metrics_dir),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+            "--checkpoints",
+            "2,5",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    for cp in (2, 5, 6):
+        assert (metrics_dir / "checkpoints" / f"at_{cp}" / "report" / "leaderboard.md").is_file()
+        assert (metrics_dir / "checkpoints" / f"at_{cp}" / "report" / "efficiency.md").is_file()
+    assert "Fake Label" in (tmp_path / "report" / "leaderboard.md").read_text(encoding="utf-8")
