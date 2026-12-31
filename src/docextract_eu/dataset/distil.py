@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -231,17 +232,36 @@ def _validate_candidate(
 
 
 def _retry_delay_seconds(
-    response: httpx.Response,
+    response: httpx.Response | None,
     attempt_idx: int,
     base_retry_delay_s: float,
+    *,
+    jitter: bool = False,
 ) -> float:
-    retry_after = response.headers.get("Retry-After")
-    if retry_after:
-        try:
-            return max(0.0, float(retry_after.strip()))
-        except ValueError:
-            pass
-    return min(30.0, base_retry_delay_s * (2**attempt_idx))
+    if response is not None:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                delay = max(0.0, float(retry_after.strip()))
+                return min(60.0, delay + (random.uniform(0.25, 1.5) if jitter else 0.0))
+            except ValueError:
+                pass
+    delay = min(30.0, base_retry_delay_s * (2**attempt_idx))
+    if jitter:
+        delay += random.uniform(0.25, 1.5)
+    return min(60.0, delay)
+
+
+def _wait_for_retry(
+    delay: float,
+    stop_event: threading.Event | None,
+    sleep_fn: Callable[[float], None],
+) -> None:
+    if stop_event is not None and sleep_fn is time.sleep:
+        if stop_event.wait(delay):
+            raise KeyboardInterrupt
+        return
+    sleep_fn(delay)
 
 
 def _call_teacher_api(
@@ -256,6 +276,9 @@ def _call_teacher_api(
     max_http_retries: int = 5,
     base_retry_delay_s: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    stop_event: threading.Event | None = None,
+    on_retry: Callable[[str], None] | None = None,
+    chunk_id: str = "",
 ) -> tuple[str, int, int]:
     if api_style == "anthropic":
         url = f"{base_url.rstrip('/')}/messages"
@@ -287,9 +310,26 @@ def _call_teacher_api(
             "response_format": {"type": "json_object"},
         }
 
+    label = chunk_id or model
+    use_jitter = sleep_fn is time.sleep
     response: httpx.Response | None = None
     for retry_idx in range(max_http_retries + 1):
-        response = client.post(url, headers=headers, json=payload)
+        if stop_event is not None and stop_event.is_set():
+            raise KeyboardInterrupt
+        try:
+            response = client.post(url, headers=headers, json=payload)
+        except (httpx.TimeoutException, httpx.RemoteProtocolError) as exc:
+            if retry_idx >= max_http_retries:
+                raise
+            delay = _retry_delay_seconds(None, retry_idx, base_retry_delay_s, jitter=use_jitter)
+            if on_retry is not None:
+                on_retry(
+                    f"[retry {retry_idx + 1}/{max_http_retries}] "
+                    f"{type(exc).__name__} on {label}, waiting {delay:.1f}s"
+                )
+            _wait_for_retry(delay, stop_event, sleep_fn)
+            continue
+
         if (
             response.status_code == 400
             and "temperature" in payload
@@ -299,7 +339,13 @@ def _call_teacher_api(
             response = client.post(url, headers=headers, json=payload)
         if response.status_code not in _RETRYABLE_STATUS_CODES or retry_idx >= max_http_retries:
             break
-        sleep_fn(_retry_delay_seconds(response, retry_idx, base_retry_delay_s))
+        delay = _retry_delay_seconds(response, retry_idx, base_retry_delay_s, jitter=use_jitter)
+        if on_retry is not None:
+            on_retry(
+                f"[retry {retry_idx + 1}/{max_http_retries}] "
+                f"HTTP {response.status_code} on {label}, waiting {delay:.1f}s"
+            )
+        _wait_for_retry(delay, stop_event, sleep_fn)
 
     assert response is not None
     response.raise_for_status()
@@ -393,6 +439,7 @@ def distil_chunks(
     concurrency: int = 1,
     cache_any_model: bool = True,
     on_progress: Callable[[int, int, DistilStats], None] | None = None,
+    on_retry: Callable[[str], None] | None = None,
 ) -> tuple[list[tuple[DocumentChunk, ExtractionResult]], DistilStats]:
     """Distil structured extractions from a teacher API with caching and a hard cost cap."""
     if concurrency < 1:
@@ -521,6 +568,10 @@ def distil_chunks(
                     if not budget_exhausted:
                         budget_exhausted = True
                         stats.budget_stopped += 1
+                        if on_retry is not None:
+                            on_retry(
+                                f"Budget cap (${max_cost_usd:.2f}) reached; stopping new requests."
+                            )
                     stopped_for_budget = True
                     break
                 reserved_cost += projected_cost
@@ -545,6 +596,9 @@ def distil_chunks(
                     max_http_retries=max_http_retries,
                     base_retry_delay_s=base_retry_delay_s,
                     sleep_fn=sleep_fn,
+                    stop_event=stop_event,
+                    on_retry=on_retry,
+                    chunk_id=chunk.chunk_id,
                 )
                 call_succeeded = True
             finally:

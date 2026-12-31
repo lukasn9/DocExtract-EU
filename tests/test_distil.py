@@ -854,3 +854,45 @@ def test_parallel_distil_exits_promptly_on_keyboard_interrupt(tmp_path: Path) ->
             )
     finally:
         client.close()
+
+
+def test_distil_logs_retries_on_429_and_timeout(tmp_path: Path) -> None:
+    chunk = _make_chunk(
+        chunk_id="retry-vis-1",
+        text="Article 35. Processing likely to result in a high risk.",
+    )
+    payload = _valid_payload("likely to result in a high risk")
+    calls = 0
+    retry_messages: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadTimeout("timed out", request=request)
+        if calls == 2:
+            return httpx.Response(429, headers={"Retry-After": "1"}, text="rate limited")
+        return httpx.Response(200, json=_mock_response(json.dumps(payload), 400, 100))
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        results, stats = distil_chunks(
+            [chunk],
+            provider="openai",
+            cache_path=tmp_path / "retry_vis.jsonl",
+            client=client,
+            api_key="sk-test",
+            sleep_fn=lambda _s: None,
+            on_retry=retry_messages.append,
+        )
+    finally:
+        client.close()
+
+    assert len(results) == 1
+    assert stats.passed_first_try == 1
+    assert calls == 3
+    assert len(retry_messages) == 2
+    assert "ReadTimeout" in retry_messages[0]
+    assert "retry-vis-1" in retry_messages[0]
+    assert "HTTP 429" in retry_messages[1]
+    assert "retry-vis-1" in retry_messages[1]

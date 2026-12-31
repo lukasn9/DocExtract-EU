@@ -277,6 +277,7 @@ def distil(
             concurrency=concurrency,
             cache_any_model=not strict_model_cache,
             on_progress=None if dry_run else _report_progress,
+            on_retry=None if dry_run else (lambda msg: typer.echo(msg, err=True)),
             dry_run=dry_run,
         )
     except KeyboardInterrupt as exc:
@@ -285,6 +286,15 @@ def distil(
             err=True,
         )
         raise typer.Exit(code=130) from exc
+    except httpx.TimeoutException as exc:
+        typer.echo(
+            f"Timeout calling teacher API: {exc}\n"
+            f"Completed chunks remain cached in {cache_path}. "
+            "Try re-running with lower --concurrency, switching to another model, "
+            "or using --provider deepseek.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
     except httpx.HTTPStatusError as exc:
         body = exc.response.text.strip()[:400]
         typer.echo(
