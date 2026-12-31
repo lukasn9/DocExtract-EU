@@ -347,12 +347,26 @@ def curate(
 
     import httpx
 
-    from docextract_eu.dataset.distil import distil_chunks
+    from docextract_eu.dataset.distil import DistilStats, distil_chunks
 
     for split_name, prefix, chunks in (
         ("public", "pub", public_chunks),
         ("private", "priv", private_chunks),
     ):
+        def _report_progress(
+            done: int,
+            total: int,
+            current_stats: DistilStats,
+            label: str = split_name,
+        ) -> None:
+            ok_count = current_stats.passed_first_try + current_stats.passed_after_retry
+            typer.echo(
+                f"[{label} {done}/{total}] ok={ok_count} "
+                f"cached={current_stats.cached} rejected={current_stats.rejected} "
+                f"cost=${current_stats.estimated_cost_usd:.4f}",
+                err=True,
+            )
+
         try:
             pairs, stats = distil_chunks(
                 chunks=chunks,
@@ -361,6 +375,7 @@ def curate(
                 cache_path=cache_path,
                 max_cost_usd=max_cost_usd,
                 concurrency=concurrency,
+                on_progress=None if dry_run else _report_progress,
                 on_retry=None if dry_run else (lambda msg: typer.echo(msg, err=True)),
                 dry_run=dry_run,
             )

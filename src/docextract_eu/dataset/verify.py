@@ -51,8 +51,6 @@ _CHAR_TRANSLATIONS = str.maketrans(
 )
 
 _WHITESPACE_RE = re.compile(r"\s+")
-_LEADING_ELLIPSIS_RE = re.compile(r"^(?:\.{3,}\s*)+")
-_TRAILING_ELLIPSIS_RE = re.compile(r"(?:\s*\.{3,})+$")
 _LEADING_NUMBER_RE = re.compile(r"\d+")
 
 _REFERENCE_PATTERNS: dict[str, str] = {
@@ -71,13 +69,21 @@ class VerificationReport(BaseModel):
     recital_checks: list[bool] = Field(default_factory=list)
 
 
+def _strip_edge_ellipses(text: str) -> str:
+    """Strip leading and trailing ellipsis runs in linear time without regex backtracking."""
+    result = text.strip()
+    while result.startswith("..."):
+        result = result.lstrip(".").lstrip()
+    while result.endswith("..."):
+        result = result.rstrip(".").rstrip()
+    return result
+
+
 def normalize_for_match(text: str) -> str:
     """Normalise text for deterministic substring and fuzzy quote matching."""
     normalised = text.translate(_CHAR_TRANSLATIONS).lower()
     normalised = _WHITESPACE_RE.sub(" ", normalised).strip()
-    normalised = _LEADING_ELLIPSIS_RE.sub("", normalised)
-    normalised = _TRAILING_ELLIPSIS_RE.sub("", normalised)
-    return normalised.strip()
+    return _strip_edge_ellipses(normalised)
 
 
 def quote_match_score(quote: str, source_text: str) -> float:

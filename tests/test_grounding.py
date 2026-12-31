@@ -180,3 +180,9 @@ def test_verify_extraction_enforces_needs_human_review_for_draft_and_ambiguous()
     ambiguous_good = ambiguous_bad.model_copy(deep=True)
     ambiguous_good.fields[0].needs_human_review = True
     assert verify_extraction(ambiguous_good, SOURCE_EN).passed is True
+
+
+def test_normalize_for_match_handles_long_toc_dot_leaders() -> None:
+    toc_text = "... " + "Section 1 " + ("." * 80) + " 42 ..."
+    normalised = normalize_for_match(toc_text)
+    assert normalised == "section 1 " + ("." * 80) + " 42"
