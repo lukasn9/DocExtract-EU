@@ -222,3 +222,35 @@ def test_student_configs_enable_sdpa_and_group_by_length(filename: str) -> None:
     kwargs, _ = _build_sft_config_kwargs(cfg, DummySFTConfigWithPerf)
     assert kwargs["group_by_length"] is True
     assert kwargs["gradient_checkpointing_kwargs"] == {"use_reentrant": False}
+
+
+def test_build_sft_config_kwargs_passes_step_checkpoints() -> None:
+    from docextract_eu.train.sft import _build_sft_config_kwargs
+
+    class DummySFTConfigSteps:
+        def __init__(
+            self,
+            output_dir: str,
+            save_strategy: str = "epoch",
+            save_steps: float = 500,
+            eval_strategy: str = "epoch",
+            eval_steps: float = 500,
+            save_total_limit: int = 2,
+        ) -> None:
+            self.output_dir = output_dir
+
+    cfg = load_train_config(CONFIG_DIR / "ministral3_3b.yaml").model_copy(
+        update={
+            "save_strategy": "steps",
+            "save_steps": 30,
+            "eval_strategy": "steps",
+            "eval_steps": 30,
+            "save_total_limit": 4,
+        }
+    )
+    kwargs, _ = _build_sft_config_kwargs(cfg, DummySFTConfigSteps)
+    assert kwargs["save_strategy"] == "steps"
+    assert kwargs["save_steps"] == 30
+    assert kwargs["eval_strategy"] == "steps"
+    assert kwargs["eval_steps"] == 30
+    assert kwargs["save_total_limit"] == 4

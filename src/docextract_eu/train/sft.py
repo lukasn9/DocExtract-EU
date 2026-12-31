@@ -65,7 +65,9 @@ class TrainConfig(BaseModel):
     optim: str = "adamw_torch"
     logging_steps: int = Field(default=10, gt=0)
     eval_strategy: str = "epoch"
+    eval_steps: float | int | None = Field(default=None, gt=0)
     save_strategy: str = "epoch"
+    save_steps: float | int | None = Field(default=None, gt=0)
     save_total_limit: int = Field(default=2, gt=0)
     seed: int = 42
     completion_only_loss: bool = True
@@ -195,6 +197,10 @@ def _build_sft_config_kwargs(
         "group_by_length": cfg.group_by_length,
         "report_to": cfg.report_to,
     }
+    if cfg.save_steps is not None:
+        kwargs["save_steps"] = cfg.save_steps
+    if cfg.eval_steps is not None:
+        kwargs["eval_steps"] = cfg.eval_steps
     if cfg.gradient_checkpointing and "gradient_checkpointing_kwargs" in params:
         kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
     if "warmup_ratio" in params or has_var_kw:

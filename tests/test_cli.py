@@ -180,7 +180,11 @@ def test_training_notebook_qlora_merge_and_baseline_paths() -> None:
     assert merged["model_name"] == "mistralai/Ministral-3-3B-Instruct-2512-BF16"
     assert merged["target_family"] == "ministral3_3b"
     assert merged["load_in_4bit"] is True
-    assert merged["output_dir"] == "outputs/ministral3_3b_lora_qlora"
+    assert merged["output_dir"] == "outputs/ministral3_3b_lora_v2_qlora"
+    assert merged["save_strategy"] == "steps"
+    assert merged["eval_strategy"] == "steps"
+    assert merged["save_steps"] == merged["eval_steps"] == 30
+    assert merged["save_total_limit"] == 4
 
     save_cell = next(c for c in nb["cells"] if c.get("id") == "save-summary")
     assert "adapter_config.json" in "".join(save_cell["source"])
