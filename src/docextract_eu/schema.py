@@ -21,6 +21,12 @@ DocType = Literal[
 
 Language = Literal["en", "nl"]
 
+Difficulty = Literal["easy", "medium", "hard"]
+
+LengthBucket = Literal["short", "medium", "long"]
+
+BenchmarkSplit = Literal["public", "private"]
+
 ApplicabilityStatus = Literal[
     "in_force",
     "adopted_not_yet_applicable",
@@ -164,3 +170,7 @@ class BenchmarkItem(BaseModel):
     verified_at: str | None = None
     notes: str = ""
     is_negative_case: bool = False
+    split: BenchmarkSplit = "public"
+    difficulty: Difficulty = "medium"
+    length_bucket: LengthBucket = "medium"
+    tags: list[str] = Field(default_factory=list)
