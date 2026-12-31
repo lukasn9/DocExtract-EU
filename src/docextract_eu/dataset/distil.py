@@ -290,6 +290,13 @@ def _call_teacher_api(
     response: httpx.Response | None = None
     for retry_idx in range(max_http_retries + 1):
         response = client.post(url, headers=headers, json=payload)
+        if (
+            response.status_code == 400
+            and "temperature" in payload
+            and "temperature" in response.text.lower()
+        ):
+            payload = {k: v for k, v in payload.items() if k != "temperature"}
+            response = client.post(url, headers=headers, json=payload)
         if response.status_code not in _RETRYABLE_STATUS_CODES or retry_idx >= max_http_retries:
             break
         sleep_fn(_retry_delay_seconds(response, retry_idx, base_retry_delay_s))

@@ -770,3 +770,46 @@ def test_openai_and_anthropic_providers_mocked(tmp_path: Path) -> None:
     assert str(anth_seen[0].url) == "https://api.anthropic.com/v1/messages"
     assert anth_seen[0].headers["x-api-key"] == "sk-ant-test"
     assert anth_seen[0].headers["anthropic-version"] == "2023-06-01"
+
+
+def test_call_teacher_retries_without_deprecated_temperature(tmp_path: Path) -> None:
+    chunk = _make_chunk()
+    quote = "likely to result in a high risk to the rights and freedoms"
+    payload = _valid_payload(quote)
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        bodies.append(body)
+        if "temperature" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "`temperature` is deprecated for this model.",
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"type": "text", "text": json.dumps(payload)}],
+                "usage": {"input_tokens": 700, "output_tokens": 150},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        results, stats = distil_chunks(
+            [chunk],
+            provider="anthropic",
+            cache_path=tmp_path / "temp_retry_cache.jsonl",
+            client=client,
+            api_key="sk-ant-test",
+        )
+    assert len(results) == 1
+    assert stats.passed_first_try == 1
+    assert len(bodies) == 2
+    assert "temperature" in bodies[0]
+    assert "temperature" not in bodies[1]
