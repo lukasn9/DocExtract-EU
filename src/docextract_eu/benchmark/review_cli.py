@@ -345,21 +345,40 @@ def curate(
     if not draft_gold:
         return
 
+    import httpx
+
     from docextract_eu.dataset.distil import distil_chunks
 
     for split_name, prefix, chunks in (
         ("public", "pub", public_chunks),
         ("private", "priv", private_chunks),
     ):
-        pairs, stats = distil_chunks(
-            chunks=chunks,
-            provider=provider,
-            model=model,
-            cache_path=cache_path,
-            max_cost_usd=max_cost_usd,
-            concurrency=concurrency,
-            dry_run=dry_run,
-        )
+        try:
+            pairs, stats = distil_chunks(
+                chunks=chunks,
+                provider=provider,
+                model=model,
+                cache_path=cache_path,
+                max_cost_usd=max_cost_usd,
+                concurrency=concurrency,
+                on_retry=None if dry_run else (lambda msg: typer.echo(msg, err=True)),
+                dry_run=dry_run,
+            )
+        except KeyboardInterrupt as exc:
+            typer.echo(
+                f"\nInterrupted during {split_name} drafting. "
+                f"Completed chunks remain cached in {cache_path}.",
+                err=True,
+            )
+            raise typer.Exit(code=130) from exc
+        except httpx.HTTPStatusError as exc:
+            body = exc.response.text.strip()[:400]
+            typer.echo(
+                f"HTTP {exc.response.status_code} from teacher API: {body or exc}\n"
+                f"Completed chunks remain cached in {cache_path}.",
+                err=True,
+            )
+            raise typer.Exit(code=1) from exc
         typer.echo(f"{split_name}_draft_stats={stats.model_dump_json()}")
         if not dry_run and pairs:
             items = build_benchmark_items(pairs, split=split_name, id_prefix=prefix)  # type: ignore[arg-type]

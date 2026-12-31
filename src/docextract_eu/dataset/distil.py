@@ -306,6 +306,7 @@ def _call_teacher_api(
         payload = {
             "model": model,
             "messages": messages,
+            "max_tokens": 4096,
             "temperature": temperature,
             "response_format": {"type": "json_object"},
         }
