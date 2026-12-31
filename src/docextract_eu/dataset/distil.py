@@ -441,6 +441,7 @@ def distil_chunks(
     )
 
     lock = threading.Lock()
+    stop_event = threading.Event()
     reserved_cost = 0.0
     budget_exhausted = False
     completed_count = 0
@@ -462,6 +463,9 @@ def distil_chunks(
 
     def _process_one(idx: int, chunk: DocumentChunk) -> None:
         nonlocal reserved_cost, budget_exhausted, completed_count, made_api_call
+
+        if stop_event.is_set():
+            return
 
         key = _cache_key(resolved_model, PROMPT_VERSION, chunk.sha256)
         with lock:
@@ -501,6 +505,8 @@ def distil_chunks(
         stopped_for_budget = False
 
         for attempt in range(1, 3):
+            if stop_event.is_set():
+                return
             projected_input = _estimate_messages_tokens(messages)
             projected_cost = _calculate_cost_usd(
                 projected_input,
@@ -566,7 +572,7 @@ def distil_chunks(
             if attempt == 1:
                 messages = _build_retry_messages(base_messages, raw_content, errors)
 
-        if stopped_for_budget:
+        if stopped_for_budget or stop_event.is_set():
             return
 
         if accepted is not None:
@@ -620,15 +626,22 @@ def distil_chunks(
         if concurrency == 1:
             for idx, chunk in enumerate(chunks):
                 _process_one(idx, chunk)
-                if budget_exhausted:
+                if budget_exhausted or stop_event.is_set():
                     break
         else:
-            with ThreadPoolExecutor(max_workers=concurrency) as executor:
-                futures = [
-                    executor.submit(_process_one, idx, chunk) for idx, chunk in enumerate(chunks)
-                ]
+            executor = ThreadPoolExecutor(max_workers=concurrency)
+            futures = [
+                executor.submit(_process_one, idx, chunk) for idx, chunk in enumerate(chunks)
+            ]
+            try:
                 for future in as_completed(futures):
                     future.result()
+            except KeyboardInterrupt:
+                stop_event.set()
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                executor.shutdown(wait=True)
     finally:
         if owns_client:
             http_client.close()

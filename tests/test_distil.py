@@ -813,3 +813,44 @@ def test_call_teacher_retries_without_deprecated_temperature(tmp_path: Path) -> 
     assert len(bodies) == 2
     assert "temperature" in bodies[0]
     assert "temperature" not in bodies[1]
+
+
+def test_parallel_distil_exits_promptly_on_keyboard_interrupt(tmp_path: Path) -> None:
+    chunks = [
+        _make_chunk(
+            chunk_id=f"c{i}",
+            text=f"Article 35. Condition {i} likely to result in a high risk.",
+        )
+        for i in range(6)
+    ]
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json=_mock_response(
+                json.dumps(_valid_payload("likely to result in a high risk")),
+                400,
+                100,
+            ),
+        )
+
+    def interrupt_on_first(done: int, total: int, stats: DistilStats) -> None:
+        raise KeyboardInterrupt()
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            distil_chunks(
+                chunks,
+                provider="deepseek",
+                cache_path=tmp_path / "ki_cache.jsonl",
+                client=client,
+                api_key="ds-test-key",
+                concurrency=4,
+                on_progress=interrupt_on_first,
+            )
+    finally:
+        client.close()

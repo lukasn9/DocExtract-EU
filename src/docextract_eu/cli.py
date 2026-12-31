@@ -279,6 +279,12 @@ def distil(
             on_progress=None if dry_run else _report_progress,
             dry_run=dry_run,
         )
+    except KeyboardInterrupt as exc:
+        typer.echo(
+            f"\nInterrupted. Completed chunks remain cached in {cache_path}.",
+            err=True,
+        )
+        raise typer.Exit(code=130) from exc
     except httpx.HTTPStatusError as exc:
         body = exc.response.text.strip()[:400]
         typer.echo(
