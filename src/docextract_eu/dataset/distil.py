@@ -24,11 +24,25 @@ PROVIDER_CONFIGS: dict[str, dict[str, str]] = {
         "base_url": "https://api.deepseek.com/v1",
         "default_model": "deepseek-chat",
         "api_key_env": "DEEPSEEK_API_KEY",
+        "api_style": "openai",
     },
     "openrouter": {
         "base_url": "https://openrouter.ai/api/v1",
         "default_model": "deepseek/deepseek-chat",
         "api_key_env": "OPENROUTER_API_KEY",
+        "api_style": "openai",
+    },
+    "openai": {
+        "base_url": "https://api.openai.com/v1",
+        "default_model": "gpt-4o-mini",
+        "api_key_env": "OPENAI_API_KEY",
+        "api_style": "openai",
+    },
+    "anthropic": {
+        "base_url": "https://api.anthropic.com/v1",
+        "default_model": "claude-3-5-haiku-latest",
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "api_style": "anthropic",
     },
 }
 
@@ -37,6 +51,16 @@ DEFAULT_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
     "deepseek-reasoner": {"input": 0.55, "output": 2.19},
     "deepseek/deepseek-chat": {"input": 0.30, "output": 0.90},
     "deepseek/deepseek-r1": {"input": 0.55, "output": 2.19},
+    "gpt-4o-mini": {"input": 0.15, "output": 0.60},
+    "gpt-4.1-mini": {"input": 0.40, "output": 1.60},
+    "gpt-4.1-nano": {"input": 0.10, "output": 0.40},
+    "gpt-5-nano": {"input": 0.05, "output": 0.40},
+    "gpt-5-mini": {"input": 0.25, "output": 2.00},
+    "claude-3-5-haiku-latest": {"input": 0.80, "output": 4.00},
+    "claude-haiku-4-5-20251001": {"input": 1.00, "output": 5.00},
+    "anthropic/claude-haiku-5.5": {"input": 0.10, "output": 0.50},
+    "mistralai/mistral-5-nano": {"input": 0.042, "output": 0.12},
+    "mistralai/mistral-5-flash": {"input": 0.084, "output": 0.24},
 }
 
 DEFAULT_FALLBACK_PRICING_USD_PER_1M: dict[str, float] = {
@@ -48,7 +72,7 @@ _CODE_FENCE_RE = re.compile(
     r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
     re.DOTALL | re.IGNORECASE,
 )
-_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504, 529})
 
 CacheKey = tuple[str, str, str]
 
@@ -228,21 +252,41 @@ def _call_teacher_api(
     messages: list[dict[str, str]],
     temperature: float,
     *,
+    api_style: str = "openai",
     max_http_retries: int = 5,
     base_retry_delay_s: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[str, int, int]:
-    url = f"{base_url.rstrip('/')}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    payload: dict[str, Any] = {
-        "model": model,
-        "messages": messages,
-        "temperature": temperature,
-        "response_format": {"type": "json_object"},
-    }
+    if api_style == "anthropic":
+        url = f"{base_url.rstrip('/')}/messages"
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+        system_parts = [m["content"] for m in messages if m.get("role") == "system"]
+        chat_messages = [m for m in messages if m.get("role") != "system"]
+        payload: dict[str, Any] = {
+            "model": model,
+            "max_tokens": 4096,
+            "temperature": temperature,
+            "messages": chat_messages,
+        }
+        if system_parts:
+            payload["system"] = "\n\n".join(system_parts)
+    else:
+        url = f"{base_url.rstrip('/')}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "response_format": {"type": "json_object"},
+        }
+
     response: httpx.Response | None = None
     for retry_idx in range(max_http_retries + 1):
         response = client.post(url, headers=headers, json=payload)
@@ -254,6 +298,21 @@ def _call_teacher_api(
     response.raise_for_status()
     data = response.json()
 
+    usage = data.get("usage") or {}
+    if api_style == "anthropic":
+        blocks = data.get("content") or []
+        text_parts = [
+            str(block.get("text") or "")
+            for block in blocks
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        if not text_parts:
+            raise ValueError("Anthropic API response contained no text blocks.")
+        content = "".join(text_parts)
+        input_tokens = int(usage.get("input_tokens") or _estimate_messages_tokens(messages))
+        output_tokens = int(usage.get("output_tokens") or _estimate_tokens(content))
+        return content, input_tokens, output_tokens
+
     choices = data.get("choices") or []
     if not choices:
         raise ValueError("Teacher API response contained no choices.")
@@ -262,7 +321,6 @@ def _call_teacher_api(
     if not isinstance(content, str):
         raise ValueError("Teacher API message content must be a string.")
 
-    usage = data.get("usage") or {}
     input_tokens = int(usage.get("prompt_tokens") or _estimate_messages_tokens(messages))
     output_tokens = int(usage.get("completion_tokens") or _estimate_tokens(content))
     return content, input_tokens, output_tokens
@@ -470,6 +528,7 @@ def distil_chunks(
                     resolved_model,
                     messages,
                     temperature,
+                    api_style=provider_cfg.get("api_style", "openai"),
                     max_http_retries=max_http_retries,
                     base_retry_delay_s=base_retry_delay_s,
                     sleep_fn=sleep_fn,

@@ -227,7 +227,9 @@ def distil(
     chunks_path: Annotated[Path, typer.Argument(help="JSONL file of DocumentChunk records.")],
     output_path: Annotated[Path, typer.Argument(help="Output JSONL for verified extractions.")],
     cache_path: Annotated[Path, typer.Argument(help="Persistent teacher response cache JSONL.")],
-    provider: str = typer.Option("deepseek", help="Teacher provider: deepseek or openrouter."),
+    provider: str = typer.Option(
+        "deepseek", help="Teacher provider: deepseek, openrouter, openai, or anthropic."
+    ),
     model: str | None = typer.Option(None, help="Optional teacher model ID override."),
     max_cost_usd: float = typer.Option(2.0, help="Hard USD spending cap for this run."),
     request_delay: float = typer.Option(

@@ -714,3 +714,59 @@ def test_cross_model_cache_reuse_and_strict_mode(tmp_path: Path) -> None:
         assert len(calls) == 1
     finally:
         client.close()
+
+
+def test_openai_and_anthropic_providers_mocked(tmp_path: Path) -> None:
+    chunk = _make_chunk()
+    quote = "likely to result in a high risk to the rights and freedoms"
+    payload = _valid_payload(quote)
+
+    openai_seen: list[httpx.Request] = []
+
+    def openai_handler(request: httpx.Request) -> httpx.Response:
+        openai_seen.append(request)
+        return httpx.Response(200, json=_mock_response(json.dumps(payload), 800, 150))
+
+    with httpx.Client(transport=httpx.MockTransport(openai_handler)) as client:
+        results, stats = distil_chunks(
+            [chunk],
+            provider="openai",
+            cache_path=tmp_path / "openai_cache.jsonl",
+            client=client,
+            api_key="sk-openai-test",
+        )
+    assert len(results) == 1
+    assert stats.passed_first_try == 1
+    assert str(openai_seen[0].url) == "https://api.openai.com/v1/chat/completions"
+    assert openai_seen[0].headers["Authorization"] == "Bearer sk-openai-test"
+
+    anth_seen: list[httpx.Request] = []
+
+    def anthropic_handler(request: httpx.Request) -> httpx.Response:
+        anth_seen.append(request)
+        body = json.loads(request.content.decode("utf-8"))
+        assert "system" in body
+        assert all(m["role"] != "system" for m in body["messages"])
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"type": "text", "text": json.dumps(payload)}],
+                "usage": {"input_tokens": 900, "output_tokens": 200},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(anthropic_handler)) as client:
+        results, stats = distil_chunks(
+            [chunk],
+            provider="anthropic",
+            cache_path=tmp_path / "anth_cache.jsonl",
+            client=client,
+            api_key="sk-ant-test",
+        )
+    assert len(results) == 1
+    assert stats.passed_first_try == 1
+    assert stats.input_tokens == 900
+    assert stats.output_tokens == 200
+    assert str(anth_seen[0].url) == "https://api.anthropic.com/v1/messages"
+    assert anth_seen[0].headers["x-api-key"] == "sk-ant-test"
+    assert anth_seen[0].headers["anthropic-version"] == "2023-06-01"
