@@ -419,6 +419,9 @@ def export_prompt(
     item: str | None = typer.Option(
         None, "--item", help="Specific item_id to print or copy."
     ),
+    size: int | None = typer.Option(
+        None, "--size", "-n", min=1, help="Optional stratified subset size (e.g. 10 or 50)."
+    ),
     output_dir: Annotated[
         Path | None, typer.Option("--output-dir", "-o", help="Write one prompt file per item.")
     ] = None,
@@ -430,6 +433,7 @@ def export_prompt(
     ),
 ) -> None:
     """Export copy-paste prompts for running benchmarks in web chat interfaces."""
+    from docextract_eu.benchmark.curate import select_mini_subset
     from docextract_eu.benchmark.manifest import load_benchmark_items
     from docextract_eu.eval.manual import (
         copy_text_to_clipboard,
@@ -441,6 +445,8 @@ def export_prompt(
     if not items:
         typer.echo(f"No benchmark items found in {benchmark_path}.")
         return
+    if size is not None and size < len(items):
+        items = select_mini_subset(items, size=size)
 
     include_system = not split_system
     if output_dir is not None:
@@ -543,6 +549,9 @@ def evaluate(
     models: str | None = typer.Option(
         None, help="Optional comma-separated model names or labels to run from config."
     ),
+    size: int | None = typer.Option(
+        None, "--size", "-n", min=1, help="Optional stratified subset size (e.g. 10 or 50)."
+    ),
     checkpoints: str = typer.Option(
         "5,10,25,50,75,100",
         help="Comma-separated problem counts at which to emit intermediate graphs.",
@@ -555,11 +564,14 @@ def evaluate(
 ) -> None:
     """Evaluate configured models with checkpoint graphs at 5/10/25/50/75/100 items."""
     from docextract_eu.analysis.report import generate_report_bundle
+    from docextract_eu.benchmark.curate import select_mini_subset
     from docextract_eu.benchmark.manifest import load_benchmark_items
     from docextract_eu.eval.metrics import EvaluationMetrics, score_predictions
     from docextract_eu.eval.runners import load_model_specs, run_benchmark
 
     items = load_benchmark_items(benchmark_path)
+    if size is not None and size < len(items):
+        items = select_mini_subset(items, size=size)
     specs = load_model_specs(config)
     if models:
         selected = {part.strip() for part in models.split(",") if part.strip()}
