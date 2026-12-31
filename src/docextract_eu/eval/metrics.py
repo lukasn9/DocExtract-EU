@@ -25,6 +25,7 @@ _FENCE_RE = re.compile(
     r"^```(?:[a-zA-Z0-9_-]+[ \t]*\r?\n)?(.*?)```$",
     re.DOTALL,
 )
+_EOS_TOKEN_RE = re.compile(r"(?:</s>|<\|im_end\|>|<\|eot_id\|>|<\|endoftext\|>)+\s*$")
 _WHITESPACE_RE = re.compile(r"\s+")
 _CITATION_PREFIX_RE: dict[str, re.Pattern[str]] = {
     "article": re.compile(r"^(?:articles?|artikelen|artikel|art\.?)\s*", re.IGNORECASE),
@@ -108,12 +109,13 @@ class _ItemEvaluation:
 
 
 def strip_markdown_fences(text: str) -> str:
-    """Remove a single wrapping markdown code fence from model output."""
-    stripped = text.strip()
+    """Remove trailing EOS tokens and a single wrapping markdown code fence."""
+    stripped = _EOS_TOKEN_RE.sub("", text.strip()).strip()
     match = _FENCE_RE.match(stripped)
     if match is None:
         return stripped
-    return match.group(1).strip()
+    inner = match.group(1).strip()
+    return _EOS_TOKEN_RE.sub("", inner).strip()
 
 
 def _prf(tp: int, fp: int, fn: int) -> tuple[float, float, float]:

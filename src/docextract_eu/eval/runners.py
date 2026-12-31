@@ -13,6 +13,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 import httpx
 import yaml
@@ -30,7 +31,7 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 ANTHROPIC_API_VERSION = "2023-06-01"
-DEFAULT_TIMEOUT_S = 120.0
+DEFAULT_TIMEOUT_S = 300.0
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_BACKOFF_S = 1.0
 _TRANSIENT_STATUS_CODES = frozenset({429, 502, 503, 504, 529})
@@ -221,6 +222,17 @@ def _error_record(
         output_tokens=0,
         cost_usd=0.0,
         error=f"{type(error).__name__}: {error}",
+    )
+
+
+def _is_local_url(base_url: str | None) -> bool:
+    if not base_url:
+        return False
+    host = (urlparse(base_url).hostname or "").lower()
+    return (
+        host in {"localhost", "127.0.0.1", "::1"}
+        or host.startswith(("192.168.", "10."))
+        or host.endswith(".local")
     )
 
 
@@ -520,8 +532,12 @@ def run_benchmark(
     if not pending:
         return [record for record in results if record is not None]
 
+    effective_concurrency = concurrency
+    if spec.provider == "openai_compat" and _is_local_url(spec.base_url):
+        effective_concurrency = 1
+
     stop_event = threading.Event()
-    if concurrency <= 1:
+    if effective_concurrency <= 1:
         with _client_context(client) as http_client:
             for idx, key, item in pending:
                 if stop_event.is_set():
@@ -537,7 +553,7 @@ def run_benchmark(
                     on_progress(done, total)
         return [record for record in results if record is not None]
 
-    executor = ThreadPoolExecutor(max_workers=concurrency)
+    executor = ThreadPoolExecutor(max_workers=effective_concurrency)
     pending_futures: dict[Future[PredictionRecord], tuple[int, str]] = {}
     try:
         with _client_context(client) as http_client:

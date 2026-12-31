@@ -348,3 +348,19 @@ def test_eval_cli_emits_checkpoint_reports(tmp_path: Path, monkeypatch) -> None:
         (tmp_path / "sized_metrics" / "fake-model.json").read_text(encoding="utf-8")
     )
     assert sized_metrics["n_items"] == 2
+
+
+def test_strip_markdown_fences_removes_trailing_eos_tokens() -> None:
+    from docextract_eu.eval.metrics import strip_markdown_fences
+
+    assert strip_markdown_fences('{"ok": true}</s>') == '{"ok": true}'
+    assert strip_markdown_fences('```json\n{"ok": true}\n```<|im_end|>') == '{"ok": true}'
+    assert strip_markdown_fences('{"ok": true}<|eot_id|><|endoftext|>') == '{"ok": true}'
+
+
+def test_is_local_url_detects_lan_and_localhost() -> None:
+    from docextract_eu.eval.runners import _is_local_url
+
+    assert _is_local_url("http://192.168.1.150:1234/v1") is True
+    assert _is_local_url("http://localhost:1234/v1") is True
+    assert _is_local_url("https://openrouter.ai/api/v1") is False
