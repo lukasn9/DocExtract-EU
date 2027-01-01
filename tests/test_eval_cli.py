@@ -105,7 +105,7 @@ def test_load_model_specs_expands_shorthand_providers(tmp_path: Path) -> None:
     assert specs[0].base_url == "https://openrouter.ai/api/v1"
     assert specs[0].api_key_env == "OPENROUTER_API_KEY"
     assert specs[0].name == "anthropic-claude-sonnet-4"
-    assert specs[0].max_tokens == 2048
+    assert specs[0].max_tokens == 8192
     assert specs[1].provider == "anthropic"
     assert specs[1].api_key_env == "ANTHROPIC_API_KEY"
     assert specs[2].provider == "openai_compat"
@@ -364,3 +364,204 @@ def test_is_local_url_detects_lan_and_localhost() -> None:
     assert _is_local_url("http://192.168.1.150:1234/v1") is True
     assert _is_local_url("http://localhost:1234/v1") is True
     assert _is_local_url("https://openrouter.ai/api/v1") is False
+
+
+def test_eval_cli_auto_increments_eval_run_dirs_and_reuses_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from docextract_eu.cli import _next_eval_run_dir
+
+    runs_root = tmp_path / "runs"
+    assert _next_eval_run_dir(runs_root) == runs_root / "eval"
+
+    # A cache-only runs/eval directory should still be used for the first run.
+    (runs_root / "eval" / "cache").mkdir(parents=True)
+    assert _next_eval_run_dir(runs_root) == runs_root / "eval"
+
+    items = [_item("i-0"), _item("i-1")]
+    bench_path = tmp_path / "bench.jsonl"
+    save_benchmark_items(items, bench_path)
+
+    cfg_path = tmp_path / "models.yaml"
+    cfg_path.write_text(
+        "models:\n"
+        "  - provider: openai\n"
+        "    model_id: fake-model\n",
+        encoding="utf-8",
+    )
+
+    seen_cache_paths: list[Path] = []
+
+    def fake_run_benchmark(items, spec, cache_path=None, concurrency=1, on_progress=None):
+        seen_cache_paths.append(Path(cache_path))
+        return [
+            PredictionRecord(
+                item_id=item.item_id,
+                model_name=spec.name,
+                raw_output=item.gold.model_dump_json(),
+                latency_s=0.1,
+                input_tokens=10,
+                output_tokens=10,
+                cost_usd=0.0,
+            )
+            for item in items
+        ]
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("docextract_eu.eval.runners.run_benchmark", fake_run_benchmark)
+    runner = CliRunner()
+
+    for expected_dir in ("eval", "eval2", "eval3"):
+        res = runner.invoke(
+            app,
+            [
+                "eval",
+                str(bench_path),
+                "--config",
+                str(cfg_path),
+                "--no-plots",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        assert (runs_root / expected_dir / "metrics" / "fake-model.json").is_file()
+        assert (runs_root / expected_dir / "report" / "leaderboard.md").is_file()
+
+    assert seen_cache_paths
+    assert all(path == Path("runs/eval/cache/fake-model.jsonl") for path in seen_cache_paths)
+
+
+def test_openai_compat_forwards_enable_thinking_and_updates_cache_key() -> None:
+    from docextract_eu.eval.runners import cache_key, run_openai_compat
+
+    item = _item("think-1")
+    seen_payloads: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "{}"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    spec_or = ModelSpec(
+        name="or-model",
+        provider="openai_compat",
+        model_id="deepseek/deepseek-v4.1-flash-1214",
+        base_url="https://openrouter.ai/api/v1",
+        enable_thinking=False,
+    )
+    spec_local = ModelSpec(
+        name="local-model",
+        provider="openai_compat",
+        model_id="local-qwen",
+        base_url="http://localhost:1234/v1",
+        enable_thinking=False,
+    )
+    spec_default = spec_or.model_copy(update={"enable_thinking": None})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        run_openai_compat(item, spec_or, client=client, api_key="k")
+        run_openai_compat(item, spec_local, client=client, api_key="k")
+
+    assert seen_payloads[0]["reasoning"] == {"enabled": False}
+    assert "chat_template_kwargs" not in seen_payloads[0]
+    assert seen_payloads[1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "reasoning" not in seen_payloads[1]
+    assert cache_key(spec_or, item) != cache_key(spec_default, item)
+
+
+def test_openai_compat_pins_openrouter_provider_and_updates_cache_key() -> None:
+    from docextract_eu.eval.runners import cache_key, run_openai_compat
+
+    item = _item("or-prov-1")
+    seen_payloads: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "{}"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    spec_pinned = ModelSpec(
+        name="or-ds",
+        provider="openai_compat",
+        model_id="deepseek/deepseek-v4.1-flash-1214",
+        base_url="https://openrouter.ai/api/v1",
+        openrouter_provider="deepseek",
+    )
+    spec_unpinned = spec_pinned.model_copy(update={"openrouter_provider": None})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        run_openai_compat(item, spec_pinned, client=client, api_key="k")
+        run_openai_compat(item, spec_unpinned, client=client, api_key="k")
+
+    assert seen_payloads[0]["provider"] == {"order": ["deepseek"], "allow_fallbacks": False}
+    assert "provider" not in seen_payloads[1]
+    assert cache_key(spec_pinned, item) != cache_key(spec_unpinned, item)
+
+
+def test_eval_cli_runs_multiple_models_concurrently(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    import time
+
+    items = [_item("m-0"), _item("m-1")]
+    bench_path = tmp_path / "bench.jsonl"
+    save_benchmark_items(items, bench_path)
+
+    cfg_path = tmp_path / "models.yaml"
+    cfg_path.write_text(
+        "models:\n"
+        "  - provider: openai\n"
+        "    model_id: model-a\n"
+        "    label: Model A\n"
+        "  - provider: local_server\n"
+        "    model_id: model-b\n"
+        "    label: Model B\n",
+        encoding="utf-8",
+    )
+
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def fake_run_benchmark(items, spec, cache_path=None, concurrency=1, on_progress=None):
+        barrier.wait()
+        time.sleep(0.01)
+        return [
+            PredictionRecord(
+                item_id=item.item_id,
+                model_name=spec.name,
+                raw_output=item.gold.model_dump_json(),
+                latency_s=0.1,
+                input_tokens=10,
+                output_tokens=10,
+                cost_usd=0.0,
+            )
+            for item in items
+        ]
+
+    monkeypatch.setattr("docextract_eu.eval.runners.run_benchmark", fake_run_benchmark)
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "eval",
+            str(bench_path),
+            "--config",
+            str(cfg_path),
+            "--output-dir",
+            str(tmp_path / "metrics"),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+            "--no-plots",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    leaderboard = (tmp_path / "report" / "leaderboard.md").read_text(encoding="utf-8")
+    assert "Model A" in leaderboard
+    assert "Model B" in leaderboard

@@ -104,6 +104,7 @@ class ModelSpec(BaseModel):
     max_tokens: int = 1200
     guided_json: bool = False
     enable_thinking: bool | None = None
+    openrouter_provider: str | None = None
     lora_path: str | None = None
     input_cost_per_1m: float = 0.0
     output_cost_per_1m: float = 0.0
@@ -119,7 +120,7 @@ def _slugify_name(model_id: str) -> str:
     return cleaned or "model"
 
 
-def load_model_specs(path: Path, default_max_tokens: int = 2048) -> list[ModelSpec]:
+def load_model_specs(path: Path, default_max_tokens: int = 8192) -> list[ModelSpec]:
     """Load ModelSpec entries from YAML, expanding shorthand provider names."""
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     entries = raw.get("models") if isinstance(raw, dict) else raw
@@ -159,13 +160,17 @@ def cache_key(
     prompt_version: str = PROMPT_VERSION,
 ) -> str:
     """Return a deterministic cache digest keyed by model, prompt, chunk, and schema mode."""
-    key_parts = [
+    key_parts: list[object] = [
         spec.name,
         spec.model_id,
         prompt_version,
         item.chunk.sha256,
         spec.guided_json,
     ]
+    if spec.enable_thinking is not None:
+        key_parts.append(spec.enable_thinking)
+    if spec.openrouter_provider:
+        key_parts.append(f"or:{spec.openrouter_provider}")
     encoded = json.dumps(key_parts, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -303,6 +308,16 @@ def run_openai_compat(
                 "strict": True,
                 "schema": ExtractionResult.model_json_schema(),
             },
+        }
+    if spec.enable_thinking is not None:
+        if "openrouter.ai" in base_url.lower():
+            payload["reasoning"] = {"enabled": spec.enable_thinking}
+        else:
+            payload["chat_template_kwargs"] = {"enable_thinking": spec.enable_thinking}
+    if spec.openrouter_provider and "openrouter.ai" in base_url.lower():
+        payload["provider"] = {
+            "order": [spec.openrouter_provider],
+            "allow_fallbacks": False,
         }
 
     start = time.perf_counter()

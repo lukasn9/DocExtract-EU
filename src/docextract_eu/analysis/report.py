@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import warnings
 from pathlib import Path
 from typing import Any, Literal
 
@@ -522,7 +523,13 @@ def generate_report_bundle(
 
     if make_plots and sorted_results:
         plt = _import_pyplot()
-        if plt is not None:
+        if plt is None:
+            warnings.warn(
+                "matplotlib is not installed; skipping chart generation. "
+                'Install with: pip install -e ".[eval]"',
+                stacklevel=2,
+            )
+        else:
             en_nl_path = target_dir / "en_nl_comparison.png"
             grounding_path = target_dir / "grounding_vs_f1.png"
             _plot_en_nl_comparison(plt, sorted_results, en_nl_path)

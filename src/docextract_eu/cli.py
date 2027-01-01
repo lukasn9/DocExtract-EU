@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Annotated
 
@@ -528,6 +529,27 @@ def import_responses(
     )
 
 
+def _next_eval_run_dir(runs_root: Path = Path("runs")) -> Path:
+    """Return the next unused eval directory under runs_root (eval, eval2, eval3, ...)."""
+    first = runs_root / "eval"
+    existing_indices: list[int] = []
+    if runs_root.is_dir():
+        for child in runs_root.iterdir():
+            if not child.is_dir():
+                continue
+            match = re.fullmatch(r"eval(\d+)", child.name)
+            if match:
+                existing_indices.append(int(match.group(1)))
+    if (
+        not existing_indices
+        and not (first / "metrics").exists()
+        and not (first / "report").exists()
+    ):
+        return first
+    next_index = max(existing_indices, default=1) + 1
+    return runs_root / f"eval{next_index}"
+
+
 @app.command(name="eval")
 def evaluate(
     benchmark_path: Annotated[
@@ -537,8 +559,16 @@ def evaluate(
         Path, typer.Option("--config", "-c", help="YAML file listing provider/model_id entries.")
     ] = Path("configs/eval/models.yaml"),
     output_dir: Annotated[
-        Path, typer.Option("--output-dir", "-o", help="Directory for EvaluationMetrics JSON files.")
-    ] = Path("runs/eval/metrics"),
+        Path | None,
+        typer.Option(
+            "--output-dir",
+            "-o",
+            help=(
+                "Directory for EvaluationMetrics JSON files. "
+                "Defaults to runs/eval/metrics, then runs/eval2/metrics, runs/eval3/metrics, ..."
+            ),
+        ),
+    ] = None,
     cache_dir: Annotated[
         Path, typer.Option("--cache-dir", help="Directory for per-model prediction cache JSONLs.")
     ] = Path("runs/eval/cache"),
@@ -610,62 +640,110 @@ def evaluate(
     if items and (not parsed_checkpoints or parsed_checkpoints[-1] != len(items)):
         parsed_checkpoints.append(len(items))
 
-    resolved_report_dir = report_dir if report_dir is not None else output_dir.parent / "report"
-    output_dir.mkdir(parents=True, exist_ok=True)
+    resolved_output_dir = (
+        output_dir if output_dir is not None else _next_eval_run_dir(Path("runs")) / "metrics"
+    )
+    resolved_report_dir = (
+        report_dir if report_dir is not None else resolved_output_dir.parent / "report"
+    )
+    resolved_output_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
+    if not no_plots:
+        try:
+            import matplotlib  # noqa: F401
+        except ImportError:
+            typer.echo(
+                "warn: matplotlib is not installed; skipping PNG charts. "
+                'Install with: pip install -e ".[eval]"',
+                err=True,
+            )
+            no_plots = True
+    typer.echo(
+        f"run_dir={resolved_output_dir.parent} metrics_dir={resolved_output_dir} "
+        f"report_dir={resolved_report_dir} cache_dir={cache_dir}"
+    )
     checkpoint_history: dict[int, list[EvaluationMetrics]] = {}
+
+    def _run_spec_for_wave(
+        spec: object,
+        sub_items: list[object],
+        cp: int,
+        cp_metrics_dir: Path,
+    ) -> EvaluationMetrics:
+        cache_file = cache_dir / f"{spec.name}.jsonl"  # type: ignore[attr-defined]
+        preds = run_benchmark(
+            items=sub_items,  # type: ignore[arg-type]
+            spec=spec,  # type: ignore[arg-type]
+            cache_path=cache_file,
+            concurrency=concurrency,
+            on_progress=lambda done, total, name=spec.display_name: typer.echo(  # type: ignore[attr-defined]
+                f"[{name}] {done}/{total}", err=True
+            ),
+        )
+        metrics = score_predictions(
+            items=sub_items,  # type: ignore[arg-type]
+            predictions=preds,
+            model_name=spec.name,  # type: ignore[attr-defined]
+            label=spec.label,  # type: ignore[attr-defined]
+        )
+        (cp_metrics_dir / f"{spec.name}.json").write_text(  # type: ignore[attr-defined]
+            metrics.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+        (resolved_output_dir / f"{spec.name}.json").write_text(  # type: ignore[attr-defined]
+            metrics.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+        typer.echo(
+            f"checkpoint={cp} model={metrics.display_name} "
+            f"parse={metrics.json_parse_rate * 100:.1f}% "
+            f"schema={metrics.schema_valid_rate * 100:.1f}% "
+            f"field_f1={metrics.field_f1:.3f} "
+            f"cost_ok=${metrics.cost_per_successful_task_usd:.5f} "
+            f"mean_s={metrics.mean_latency_s:.2f}"
+        )
+        return metrics
 
     for cp in parsed_checkpoints:
         sub_items = items[:cp]
-        cp_metrics_dir = output_dir / "checkpoints" / f"at_{cp}" / "metrics"
-        cp_report_dir = output_dir / "checkpoints" / f"at_{cp}" / "report"
+        cp_metrics_dir = resolved_output_dir / "checkpoints" / f"at_{cp}" / "metrics"
+        cp_report_dir = resolved_output_dir / "checkpoints" / f"at_{cp}" / "report"
         cp_metrics_dir.mkdir(parents=True, exist_ok=True)
         wave_metrics: list[EvaluationMetrics] = []
 
-        for spec in specs:
-            cache_file = cache_dir / f"{spec.name}.jsonl"
+        if len(specs) == 1:
             try:
-                preds = run_benchmark(
-                    items=sub_items,
-                    spec=spec,
-                    cache_path=cache_file,
-                    concurrency=concurrency,
-                    on_progress=lambda done, total, name=spec.display_name: typer.echo(
-                        f"[{name}] {done}/{total}", err=True
-                    ),
-                )
+                wave_metrics.append(_run_spec_for_wave(specs[0], sub_items, cp, cp_metrics_dir))
             except KeyboardInterrupt as exc:
+                cache_file = cache_dir / f"{specs[0].name}.jsonl"
                 typer.echo(
-                    f"\nInterrupted during {spec.display_name}. "
+                    f"\nInterrupted during {specs[0].display_name}. "
                     f"Completed predictions remain cached in {cache_file}.",
                     err=True,
                 )
                 raise typer.Exit(code=130) from exc
+        else:
+            from concurrent.futures import ThreadPoolExecutor
 
-            metrics = score_predictions(
-                items=sub_items,
-                predictions=preds,
-                model_name=spec.name,
-                label=spec.label,
-            )
-            wave_metrics.append(metrics)
-            (cp_metrics_dir / f"{spec.name}.json").write_text(
-                metrics.model_dump_json(indent=2) + "\n", encoding="utf-8"
-            )
-            (output_dir / f"{spec.name}.json").write_text(
-                metrics.model_dump_json(indent=2) + "\n", encoding="utf-8"
-            )
-            typer.echo(
-                f"checkpoint={cp} model={metrics.display_name} "
-                f"parse={metrics.json_parse_rate * 100:.1f}% "
-                f"schema={metrics.schema_valid_rate * 100:.1f}% "
-                f"field_f1={metrics.field_f1:.3f} "
-                f"cost_ok=${metrics.cost_per_successful_task_usd:.5f} "
-                f"mean_s={metrics.mean_latency_s:.2f}"
-            )
+            executor = ThreadPoolExecutor(max_workers=len(specs))
+            try:
+                futures = [
+                    executor.submit(_run_spec_for_wave, spec, sub_items, cp, cp_metrics_dir)
+                    for spec in specs
+                ]
+                for future in futures:
+                    wave_metrics.append(future.result())
+            except KeyboardInterrupt as exc:
+                executor.shutdown(wait=False, cancel_futures=True)
+                typer.echo(
+                    "\nInterrupted during parallel eval. "
+                    f"Completed predictions remain cached in {cache_dir}.",
+                    err=True,
+                )
+                raise typer.Exit(code=130) from exc
+            else:
+                executor.shutdown(wait=True)
 
         checkpoint_history[cp] = wave_metrics
-        generate_report_bundle(
+        cp_artefacts = generate_report_bundle(
             wave_metrics,
             cp_report_dir,
             make_plots=not no_plots,
@@ -679,7 +757,11 @@ def evaluate(
             extended_plots=True,
             checkpoint_history=checkpoint_history,
         )
-        typer.echo(f"checkpoint_report={cp_report_dir} latest_report={resolved_report_dir}")
+        n_charts = sum(1 for key in cp_artefacts if key.endswith("_png"))
+        typer.echo(
+            f"checkpoint_report={cp_report_dir} latest_report={resolved_report_dir} "
+            f"charts={n_charts}"
+        )
 
 
 @app.command()

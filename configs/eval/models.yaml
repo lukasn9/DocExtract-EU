@@ -13,26 +13,28 @@
 #
 # Optional overrides per entry:
 #   label, name, base_url, api_key_env, temperature, max_tokens,
-#   guided_json, enable_thinking, lora_path, input_cost_per_1m, output_cost_per_1m
+#   guided_json, enable_thinking, openrouter_provider, lora_path, input_cost_per_1m, output_cost_per_1m
 
 models:
   - provider: openrouter
     model_id: deepseek/deepseek-v4.1-flash-1214
     label: "DeepSeek V4.1 Flash 1214"
+    enable_thinking: false
+    # openrouter_provider: deepseek  # pin a specific OpenRouter upstream provider slug
     input_cost_per_1m: 0.27
     output_cost_per_1m: 1.10
 
-  - provider: openrouter
-    model_id: qwen/qwen3.5-9b
-    label: "Qwen3.5 9B"
-    enable_thinking: false
-    input_cost_per_1m: 0.07
-    output_cost_per_1m: 0.3
+  #- provider: openrouter
+  #  model_id: qwen/qwen3.5-9b
+  #  label: "Qwen3.5 9B"
+  #  enable_thinking: false
+  #  input_cost_per_1m: 0.07
+  #  output_cost_per_1m: 0.3
 
-  - provider: local_server
-    model_id: docextract-eu-m_8b
-    label: "DocExtract-EU M 8B (v1)"
-    base_url: http://192.168.1.150:1234/v1
+  #- provider: local_server
+  #  model_id: docextract-eu-m_8b_q4_k_m_v2
+  #  label: "DocExtract-EU M 8B (v2)"
+  #  base_url: http://192.168.1.150:1234/v1
 
   #- provider: openrouter
   #  model_id: anthropic/claude-haiku-5.5
