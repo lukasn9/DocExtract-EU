@@ -1,6 +1,6 @@
-# Held-Out Benchmark
+# Benchmark
 
-This directory stores the versioned, manually verified held-out benchmark artefacts used to evaluate DocExtract-EU extraction models.
+This directory stores the versioned, manually verified benchmark artefacts used to evaluate DocExtract-EU extraction models.
 
 ## Structure
 
@@ -13,7 +13,7 @@ Items are grouped by `doc_family_id` when dataset splits are assigned so bilingu
 
 ## Verification
 
-Every candidate benchmark item must pass deterministic verification (`docextract_eu.dataset.verify.verify_extraction`) before a reviewer can sign it off:
+Every candidate benchmark item must pass deterministic verification (`docextract_eu.dataset.verify.verify_extraction`) before a reviewer signs it off:
 
 - All `field_name` values must belong to the canonical regulatory taxonomy.
 - Every evidence `quote` must match the source chunk text at or above the minimum fuzzy match score (default `0.92`).

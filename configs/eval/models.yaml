@@ -16,30 +16,35 @@
 #   guided_json, enable_thinking, lora_path, input_cost_per_1m, output_cost_per_1m
 
 models:
-  - provider: deepseek
-    model_id: deepseek-chat
-    label: "DeepSeek Chat"
+  - provider: openrouter
+    model_id: deepseek/deepseek-v4.1-flash-1214
+    label: "DeepSeek V4.1 Flash 1214"
     input_cost_per_1m: 0.27
     output_cost_per_1m: 1.10
 
   - provider: openrouter
-    model_id: qwen/qwen3-8b
-    label: "Qwen 3 8B"
+    model_id: qwen/qwen3.5-9b
+    label: "Qwen3.5 9B"
     enable_thinking: false
-    input_cost_per_1m: 0.05
-    output_cost_per_1m: 0.15
+    input_cost_per_1m: 0.07
+    output_cost_per_1m: 0.3
 
-  - provider: anthropic
-    model_id: claude-haiku-5-5
-    label: "Claude Haiku 5.5"
-    input_cost_per_1m: 0.80
-    output_cost_per_1m: 4.00
+  - provider: local_server
+    model_id: docextract-eu-m_8b
+    label: "DocExtract-EU M 8B (v1)"
+    base_url: http://192.168.1.150:1234/v1
 
-  - provider: openai
-    model_id: gpt-6-luna
-    label: "GPT-6 Luna"
-    input_cost_per_1m: 0.25
-    output_cost_per_1m: 2.00
+  #- provider: openrouter
+  #  model_id: anthropic/claude-haiku-5.5
+  #  label: "Claude Haiku 5.5"
+  #  input_cost_per_1m: 0.80
+  #  output_cost_per_1m: 4.00
+
+  #- provider: openrouter
+  #  model_id: openai/gpt-6-luna
+  #  label: "GPT-6 Luna"
+  #  input_cost_per_1m: 0.25
+  #  output_cost_per_1m: 2.00
 
   # Example local GGUF served via LM Studio or llama-server:
   # - provider: local_server
