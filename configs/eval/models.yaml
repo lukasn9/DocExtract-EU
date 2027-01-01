@@ -13,7 +13,7 @@
 #
 # Optional overrides per entry:
 #   label, name, base_url, api_key_env, temperature, max_tokens,
-#   guided_json, enable_thinking, openrouter_provider, lora_path, input_cost_per_1m, output_cost_per_1m
+#   guided_json, enable_thinking, openrouter_provider, concurrency, lora_path, input_cost_per_1m, output_cost_per_1m
 
 models:
   - provider: openrouter

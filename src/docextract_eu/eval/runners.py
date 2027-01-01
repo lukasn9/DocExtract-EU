@@ -105,6 +105,7 @@ class ModelSpec(BaseModel):
     guided_json: bool = False
     enable_thinking: bool | None = None
     openrouter_provider: str | None = None
+    concurrency: int | None = None
     lora_path: str | None = None
     input_cost_per_1m: float = 0.0
     output_cost_per_1m: float = 0.0
@@ -547,9 +548,12 @@ def run_benchmark(
     if not pending:
         return [record for record in results if record is not None]
 
-    effective_concurrency = concurrency
-    if spec.provider == "openai_compat" and _is_local_url(spec.base_url):
-        effective_concurrency = 1
+    if spec.concurrency is not None:
+        effective_concurrency = max(1, spec.concurrency)
+    else:
+        effective_concurrency = concurrency
+        if spec.provider == "openai_compat" and _is_local_url(spec.base_url):
+            effective_concurrency = 1
 
     stop_event = threading.Event()
     if effective_concurrency <= 1:

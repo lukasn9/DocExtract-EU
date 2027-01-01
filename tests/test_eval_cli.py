@@ -507,6 +507,41 @@ def test_openai_compat_pins_openrouter_provider_and_updates_cache_key() -> None:
     assert cache_key(spec_pinned, item) != cache_key(spec_unpinned, item)
 
 
+def test_run_benchmark_respects_spec_concurrency_for_local_url(tmp_path: Path) -> None:
+    import threading
+
+    items = [_item(f"loc-{idx}") for idx in range(2)]
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        barrier.wait()
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "{}"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    spec = ModelSpec(
+        name="local-vllm",
+        provider="openai_compat",
+        model_id="m",
+        base_url="http://127.0.0.1:8000/v1",
+        concurrency=2,
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        records = run_benchmark(
+            items,
+            spec,
+            cache_path=tmp_path / "cache.jsonl",
+            client=client,
+            concurrency=1,
+        )
+    assert len(records) == 2
+    assert all(r.error is None for r in records)
+
+
 def test_eval_cli_runs_multiple_models_concurrently(tmp_path: Path, monkeypatch) -> None:
     import threading
     import time

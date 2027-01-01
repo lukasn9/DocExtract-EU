@@ -692,6 +692,7 @@ def evaluate(
         (resolved_output_dir / f"{spec.name}.json").write_text(  # type: ignore[attr-defined]
             metrics.model_dump_json(indent=2) + "\n", encoding="utf-8"
         )
+        error_messages = [p.error for p in preds if p.error]
         typer.echo(
             f"checkpoint={cp} model={metrics.display_name} "
             f"parse={metrics.json_parse_rate * 100:.1f}% "
@@ -699,7 +700,10 @@ def evaluate(
             f"field_f1={metrics.field_f1:.3f} "
             f"cost_ok=${metrics.cost_per_successful_task_usd:.5f} "
             f"mean_s={metrics.mean_latency_s:.2f}"
+            + (f" errors={len(error_messages)}" if error_messages else "")
         )
+        if error_messages:
+            typer.echo(f"  sample_error[{metrics.display_name}]: {error_messages[0]}", err=True)
         return metrics
 
     for cp in parsed_checkpoints:
