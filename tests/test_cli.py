@@ -185,6 +185,9 @@ def test_training_notebook_qlora_merge_and_baseline_paths() -> None:
     assert merged["eval_strategy"] == "steps"
     assert merged["save_steps"] == merged["eval_steps"] == 30
     assert merged["save_total_limit"] == 4
+    assert merged["load_best_model_at_end"] is True
+    assert merged["metric_for_best_model"] == "eval_loss"
+    assert merged["greater_is_better"] is False
 
     save_cell = next(c for c in nb["cells"] if c.get("id") == "save-summary")
     assert "adapter_config.json" in "".join(save_cell["source"])

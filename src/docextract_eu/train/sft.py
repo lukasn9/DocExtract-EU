@@ -69,6 +69,9 @@ class TrainConfig(BaseModel):
     save_strategy: str = "epoch"
     save_steps: float | int | None = Field(default=None, gt=0)
     save_total_limit: int = Field(default=2, gt=0)
+    load_best_model_at_end: bool = False
+    metric_for_best_model: str = "eval_loss"
+    greater_is_better: bool = False
     seed: int = 42
     completion_only_loss: bool = True
     packing: bool = False
@@ -201,6 +204,10 @@ def _build_sft_config_kwargs(
         kwargs["save_steps"] = cfg.save_steps
     if cfg.eval_steps is not None:
         kwargs["eval_steps"] = cfg.eval_steps
+    if cfg.load_best_model_at_end:
+        kwargs["load_best_model_at_end"] = True
+        kwargs["metric_for_best_model"] = cfg.metric_for_best_model
+        kwargs["greater_is_better"] = cfg.greater_is_better
     if cfg.gradient_checkpointing and "gradient_checkpointing_kwargs" in params:
         kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
     if "warmup_ratio" in params or has_var_kw:
@@ -405,6 +412,8 @@ def run_sft(cfg: TrainConfig, dry_run: bool = False) -> dict[str, object]:
         "output_dir": str(output_path),
         "completion_only_loss_enabled": completion_only_enabled,
         "train_loss": metrics.get("train_loss"),
+        "best_model_checkpoint": getattr(trainer.state, "best_model_checkpoint", None),
+        "best_metric": getattr(trainer.state, "best_metric", None),
         "train_validation": train_stats,
         "val_validation": val_stats,
     }

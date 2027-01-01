@@ -236,6 +236,9 @@ def test_build_sft_config_kwargs_passes_step_checkpoints() -> None:
             eval_strategy: str = "epoch",
             eval_steps: float = 500,
             save_total_limit: int = 2,
+            load_best_model_at_end: bool = False,
+            metric_for_best_model: str = "eval_loss",
+            greater_is_better: bool = False,
         ) -> None:
             self.output_dir = output_dir
 
@@ -246,6 +249,9 @@ def test_build_sft_config_kwargs_passes_step_checkpoints() -> None:
             "eval_strategy": "steps",
             "eval_steps": 30,
             "save_total_limit": 4,
+            "load_best_model_at_end": True,
+            "metric_for_best_model": "eval_loss",
+            "greater_is_better": False,
         }
     )
     kwargs, _ = _build_sft_config_kwargs(cfg, DummySFTConfigSteps)
@@ -254,3 +260,6 @@ def test_build_sft_config_kwargs_passes_step_checkpoints() -> None:
     assert kwargs["eval_strategy"] == "steps"
     assert kwargs["eval_steps"] == 30
     assert kwargs["save_total_limit"] == 4
+    assert kwargs["load_best_model_at_end"] is True
+    assert kwargs["metric_for_best_model"] == "eval_loss"
+    assert kwargs["greater_is_better"] is False
